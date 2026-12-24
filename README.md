@@ -94,6 +94,7 @@ Each step is a tag, so you can look at the project as it was.
 | `v12` | one program, new display, starts by itself: 187 in a row |
 | `v13` | bounces above 200 mm: 126 in a row |
 | `v14` | one window, guided calibration at launch |
+| `v15` | new window with sliders, 80 to 350 mm, plate no longer sinks: 150 of 150 at 250 mm |
 
 The versions were put into git afterwards from files and snapshots saved while building, with their original dates.
 
