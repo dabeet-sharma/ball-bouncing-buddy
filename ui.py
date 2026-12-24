@@ -1,4 +1,4 @@
-"""Ball Bouncer - the two windows of buddy.py: the annotated video and the control panel.
+"""Ball Bouncer - the window of buddy.py: the annotated video with the controls at the bottom.
 
 Runs in its own process, so drawing never slows down the control loop. The engine sends pictures
 through shared memory and numbers through a queue; key presses and button clicks come back as keys.
@@ -25,7 +25,7 @@ class Link:
         self.states, self.keys = ctx.Queue(maxsize=2), ctx.Queue()
         self.proc = ctx.Process(target=window_process, args=(self.shm.name, self.states, self.keys), daemon=True)
         self.proc.start()
-        self.lines, self.last, self.gone = [], 0.0, False
+        self.lines, self.last, self.gone, self.on_click = [], 0.0, False, None
 
     def send(self, gray, state, every=1 / 30):
         now = time.time()
@@ -42,12 +42,17 @@ class Link:
     def key(self, *_):
         """Next key as a number, 255 = none (same as cv2.waitKey(1) & 0xFF)."""
         try:
-            return self.keys.get_nowait()
+            k = self.keys.get_nowait()
+            if isinstance(k, tuple):         # a click in the picture
+                if self.on_click:
+                    self.on_click(k[1], k[2])
+                return 255
+            return k
         except queue.Empty:
             if self.gone or self.proc.is_alive():
                 return 255
             self.gone = True                 # windows closed: quit ONCE, a second q would stop the way down
-            print("The windows were closed: going down.")
+            print("The window was closed: going down.")
             return ord('q')
 
     def close(self):
@@ -116,13 +121,14 @@ def dashed_circle(img, c, r, color, parts=40):
 
 
 # ---------------- the video window ----------------
-S = 1.35                                 # picture scale: 864 x 648, so both windows fit on a 1280 wide screen
-VW, VH, BAR = int(W * S), int(H * S), 44
+S = 1.6                                  # picture scale: 1024 x 768
+VW, VH, BAR = int(W * S), int(H * S), 104
 
 
 class Video:
     def __init__(self, pen):
-        self.pen, self.trail, self.heights = pen, deque(maxlen=45), deque(maxlen=150)
+        self.pen, self.bar = pen, Bar(pen)
+        self.trail, self.heights = deque(maxlen=45), deque(maxlen=150)
         self.flash, self.hits = 0.0, 0
 
     def draw(self, gray, s, fps):
@@ -133,11 +139,14 @@ class Video:
         img[:VH] = cv2.applyColorMap(big, self.tint())
         img[VH:] = BACK
         if s.get("lines") is not None:
-            self.setup(img, s["lines"])
+            self.setup(img, s)
         else:
             self.science(img[:VH], s, t)
             self.corners(img, s, fps, t)
-        self.options(img, s)
+        cv2.line(img, (0, VH), (VW, VH), LINE, 1)
+        self.bar.draw(img, s.get("bar") or [])
+        if s.get("help"):
+            self.help(img, s["help"])
         return img
 
     def tint(self):
@@ -167,6 +176,10 @@ class Video:
         cv2.line(img, (int(x0), y0), (int(x0 + bar), y0), INK, 2, cv2.LINE_AA)
         pen.text(img, "20 mm", c[0], y0 - 18, 11, INK, "", "c")
 
+        dots = s.get("dots") or []                            # the last landings
+        for i, d in enumerate(dots):
+            a = 0.35 + 0.65 * (i + 1) / len(dots)
+            cv2.circle(img, (int(d[0] * S), int(d[1] * S)), 3, tuple(int(v * a) for v in VIOLET), -1, cv2.LINE_AA)
         if s.get("path"):                                     # the shape it should follow
             cv2.polylines(img, [(np.array(s["path"]) * S).astype(np.int32)], True, (150, 110, 200), 1, cv2.LINE_AA)
         b = s.get("ball")
@@ -255,7 +268,8 @@ class Video:
             for a, b in zip(pts, pts[1:]):
                 if a and b:
                     cv2.line(img, a, b, CYAN, 2, cv2.LINE_AA)
-            pen.text(img, "height, mm  (4 s)", x0 + w - 8, y0 + 3, 11, DIM, "", "r")
+            rise = s["rises"][-10:]
+            pen.text(img, "height, mm" + (f"    last 10: {np.mean(rise):.0f} ± {np.std(rise):.0f}" if rise else ""), x0 + w - 8, y0 + 3, 11, INK if rise else DIM, "", "r")
         else:
             c, r = (x0 + 52, y0 + 51), 40                     # spirit level
             cv2.circle(img, c, r, LINE, 1, cv2.LINE_AA); cv2.circle(img, c, r // 2, LINE, 1, cv2.LINE_AA)
@@ -270,141 +284,136 @@ class Video:
             card(img, (VW - w) // 2, 30, w, 34, 0.75, BACK, AMBER)
             pen.text(img, s["msg"], VW / 2, 36, 17, AMBER, "-Bold", "c")
 
-    def setup(self, img, lines):
-        lines = [l for l in lines if l]
-        h = 30 + 28 * len(lines)
-        y = VH - h - 20
-        card(img, 90, y, VW - 180, h, 0.78, BACK, AMBER)
-        for i, l in enumerate(lines):
-            self.pen.text(img, l, VW / 2, y + 12 + 28 * i, 21 if i == 0 else 16, AMBER if i == 0 else INK, "-Bold" if i == 0 else "", "c")
+    def setup(self, img, s):
+        """Start-up and calibration: one card that says what to do now."""
+        import cv2
+        lines, step = [l for l in s["lines"] if l] or [""], s.get("step")
+        w, h = 700, 34 + 40 + 28 * (len(lines) - 1) + (26 if step else 0)
+        x, y = (VW - w) // 2, VH - h - 22
+        card(img, x, y, w, h, 0.85, BACK, AMBER)
+        yy = y + 14
+        if step:
+            n, total, title = step
+            self.pen.text(img, f"CALIBRATION  {n} of {total}   {title}", x + 24, yy, 13, DIM, "-Bold")
+            for i in range(total):
+                c = (x + w - 24 - 20 * (total - 1 - i), yy + 9)
+                cv2.circle(img, c, 6, GREEN if i < n - 1 else AMBER if i == n - 1 else LINE, -1, cv2.LINE_AA)
+            yy += 28
+        self.pen.text(img, lines[0], VW / 2, yy, 23, AMBER, "-Bold", "c")
+        for i, l in enumerate(lines[1:]):
+            self.pen.text(img, l, VW / 2, yy + 36 + 28 * i, 16, INK, "", "c")
+        self.pen.text(img, "BALL BOUNCING BUDDY", 22, 16, 20, INK, "-Bold")
 
-    def options(self, img, s):
-        keys = s.get("keys") or [("Enter", "yes"), ("u / j", "up / down"), ("q", "stop")]
-        x = 16
-        for k, what in keys:
-            w = self.pen.sprite(k, 13, "Mono-Bold").shape[1] + 12
-            card(img, x, VH + 10, w, 24, 1.0, CARD, DIM)
-            self.pen.text(img, k, x + 6, VH + 14, 13, INK, "Mono-Bold")
-            x += w + 6 + self.pen.text(img, what, x + w + 6, VH + 14, 13, DIM) + 16
+    def help(self, img, rows):
+        """The less used keys, on a card (h shows and hides it)."""
+        w, h = 520, 64 + 34 * len(rows)
+        x, y = (VW - w) // 2, (VH - h) // 2
+        card(img, x, y, w, h, 0.9, BACK, AMBER)
+        self.pen.text(img, "MORE CONTROLS", VW / 2, y + 12, 18, AMBER, "-Bold", "c")
+        for i, (keys, what, value) in enumerate(rows):
+            yy, xx = y + 50 + 34 * i, x + 24
+            for k in keys:
+                xx = self.bar.cap(img, xx, yy, k) + 6
+            self.pen.text(img, what, x + 150, yy + 4, 15, INK)
+            self.pen.text(img, value, x + w - 24, yy + 4, 15, CYAN, "Mono-Bold", "r")
 
 
-# ---------------- the control panel ----------------
-PW, PH = 390, 764
+UP, DOWN, LEFT, RIGHT = 1, 2, 3, 4                 # our codes for the arrow keys
+NAMES = {UP: "↑", DOWN: "↓", LEFT: "←", RIGHT: "→", 13: "Enter", 32: "Space"}
 
 
-class Panel:
+class Bar:
+    """The controls at the bottom. Every key drawn here can also be clicked."""
     def __init__(self, pen):
-        self.pen, self.buttons, self.pressed = pen, [], (None, 0.0)
+        self.pen, self.spots, self.pressed = pen, [], (None, 0.0)
 
-    def button(self, img, x, y, w, h, label, key, on=False, color=CYAN, size=15):
+    def press(self, k):
+        self.pressed = (k, time.time())
+
+    def hot(self, k):
+        return self.pressed[0] == k and time.time() - self.pressed[1] < 0.18
+
+    def cap(self, img, x, y, k):
+        """One key, drawn like a key on a keyboard. -> x where it ends"""
         import cv2
-        hot = self.pressed[0] == (x, y) and time.time() - self.pressed[1] < 0.15
-        cv2.rectangle(img, (x, y), (x + w, y + h), color if on or hot else CARD, -1)
-        cv2.rectangle(img, (x, y), (x + w, y + h), color if on else LINE, 1, cv2.LINE_AA)
-        self.pen.text(img, label, x + w / 2, y + h / 2 - size * 0.62, size, BACK if on or hot else INK, "-Bold", "c")
-        self.buttons.append((x, y, w, h, key))
+        k = ord(k) if isinstance(k, str) else k
+        name = NAMES.get(k, chr(k))
+        w = max(28, self.pen.sprite(name, 15, "-Bold").shape[1] + 14)
+        cv2.rectangle(img, (x, y + 2), (x + w, y + 28), LINE, -1)
+        cv2.rectangle(img, (x, y), (x + w, y + 25), AMBER if self.hot(k) else CARD, -1)
+        cv2.rectangle(img, (x, y), (x + w, y + 25), DIM, 1, cv2.LINE_AA)
+        self.pen.text(img, name, x + w / 2 + 1, y + 3, 15, BACK if self.hot(k) else INK, "-Bold", "c")
+        self.spots.append((x, y, x + w, y + 28, k))
+        return x + w
 
-    def stepper(self, img, y, label, value, less, more):
-        self.pen.text(img, label, 18, y + 6, 14, DIM)
-        self.button(img, 186, y, 38, 30, "−", less)
-        self.pen.text(img, value, 276, y + 5, 16, INK, "Mono-Bold", "c")
-        self.button(img, 332, y, 38, 30, "+", more)
+    def key_width(self, k):
+        return self.pen.sprite(NAMES.get(ord(k) if isinstance(k, str) else k, k), 12, "Mono-Bold").shape[1]
 
-    def title(self, img, y, s):
+    def width(self, item):
+        kind = item[0]
+        if kind == "tab":
+            return self.pen.sprite(item[2], 15, "-Bold").shape[1] + self.key_width(item[1]) + 38
+        caps = sum(max(28, self.pen.sprite(NAMES.get(ord(k) if isinstance(k, str) else k, k if isinstance(k, str) else ""), 15, "-Bold").shape[1] + 14) + 5 for k in item[1])
+        text = self.pen.sprite(item[2], 14, "").shape[1] + 5
+        return caps + text + (self.pen.sprite(item[3], 15, "Mono-Bold").shape[1] + 7 if item[3] else 0)
+
+    def draw(self, img, rows):
+        """rows of ("tab", key, text, on, colour) or ("keys", (keys...), text, value)"""
         import cv2
-        w = self.pen.text(img, s, 18, y, 12, AMBER, "-Bold")
-        cv2.line(img, (26 + w, y + 8), (PW - 18, y + 8), LINE, 1, cv2.LINE_AA)
-
-    def draw(self, s):
-        img = np.full((PH, PW, 3), BACK, np.uint8)
-        self.buttons = []
-        pen = self.pen
-        pen.text(img, "BALL BOUNCING BUDDY", PW / 2, 10, 19, INK, "-Bold", "c")
-        if s.get("lines") is not None:
-            pen.text(img, "Getting ready: follow the video window", PW / 2, 46, 14, DIM, "", "c")
-            self.button(img, 18, 90, 172, 54, "UP 1°", "u")
-            self.button(img, 200, 90, 172, 54, "DOWN 1°", "j")
-            self.button(img, 18, 156, 354, 60, "YES / NEXT", "\r", True, GREEN, 18)
-            self.button(img, 18, 230, 354, 44, "STOP", "q", False, RED)
-            return img
-        bal = s["mode"] == "BALANCE"
-        self.button(img, 18, 44, 172, 46, "BALANCE", "n", bal, CYAN, 17)
-        self.button(img, 200, 44, 172, 46, "BOUNCE", "m", not bal, AMBER, 17)
-        if bal:
-            self.title(img, 104, "SHAPE")
-            for i, (k, name) in enumerate((("0", "middle"), ("1", "circle"), ("2", "square"), ("3", "triangle"), ("4", "star"), ("5", "figure 8"))):
-                self.button(img, 18 + 120 * (i % 3), 128 + 42 * (i // 3), 112, 34, name, k, s["shape"] == k, VIOLET, 14)
-            self.stepper(img, 218, "Size", f"{s['size']:.0f} mm", "[", "]")
-            self.stepper(img, 254, "Speed", f"x{s['rate']:.1f}", ",", ".")
-            self.stepper(img, 290, "Plate height", f"{s['lift_goal']:.0f}/{s['lift_top']:.0f}", "j", "u")
-        else:
-            self.title(img, 104, "START")
-            go = s["phase_id"] in ("LAUNCH", "AIR")
-            self.button(img, 18, 128, 228, 50, "STOP BOUNCING" if go else "START BY ITSELF", "b", go or s["armed"], RED if go else GREEN, 16)
-            self.button(img, 254, 128, 118, 50, "REPEAT", "a", s["auto"], GREEN, 14)
-            self.title(img, 192, "BOUNCE HEIGHT")
-            for i, (k, mm) in enumerate((("6", 120), ("7", 200), ("8", 350), ("9", 500))):
-                self.button(img, 18 + 90 * i, 214, 82, 34, f"{mm}", k, abs(s["height"] - mm) < 1, AMBER, 15)
-            self.stepper(img, 254, "Fine", f"{s['height']:.0f} mm", "j", "u")
-            self.stepper(img, 290, "Stop after", f"{s['goal']} hits" if s["goal"] else "never", "[", "]")
-        self.title(img, 334, "TUNING")
-        self.stepper(img, 356, "Balance strength", f"{s['gain']:.1f}", "-", "+")
-        self.stepper(img, 392, "Ball darkness", f"{s['dark_pct']} %", "<", ">")
-        if bal:
-            self.stepper(img, 428, "Level back", f"{s['trim'][0]:+.1f}°", "s", "w")
-            self.stepper(img, 464, "Level right", f"{s['trim'][1]:+.1f}°", "z", "x")
-        else:
-            pen.text(img, "Level and punch are learned by themselves:", 18, 432, 13, DIM)
-            pen.text(img, f"back {s['level'][0]:+.2f}°   right {s['level'][1]:+.2f}°   punch {s['extra']:+.0f} mm/s", 18, 454, 13, INK, "Mono")
-        self.chart(img, s, 508)
-        self.button(img, 18, PH - 54, 112, 40, "PAUSED" if s["paused"] else "PAUSE", " ", s["paused"], AMBER, 14)
-        self.button(img, 138, PH - 54, 112, 40, "SAVE", "c", False, GREEN, 14)
-        self.button(img, 258, PH - 54, 114, 40, "QUIT", "q", False, RED, 14)
-        return img
-
-    def chart(self, img, s, y):
-        import cv2
-        pen, h = self.pen, 150
-        self.title(img, y, "LANDINGS AND RISE" if s["mode"] == "BOUNCE" else "MOTORS")
-        y += 22
-        if s["mode"] == "BOUNCE":
-            c, r = (92, y + h // 2), 66                       # target board, 40 mm radius
-            for q in (1.0, 0.5, 0.25):
-                cv2.circle(img, c, int(r * q), LINE, 1, cv2.LINE_AA)
-            pen.text(img, "40 mm", c[0] + r - 6, y + 2, 10, DIM)
-            pts = s["landings"]
-            for i, (x, yy) in enumerate(pts):
-                a = (i + 1) / len(pts)
-                q = (int(c[0] + np.clip(x / 40, -1.1, 1.1) * r), int(c[1] - np.clip(yy / 40, -1.1, 1.1) * r))
-                cv2.circle(img, q, 4 if i == len(pts) - 1 else 3, RED if i == len(pts) - 1 else tuple(int(v * (0.3 + 0.7 * a)) for v in CYAN), -1, cv2.LINE_AA)
-            rise, top = s["rises"][-24:], max(150.0, s["height"] * 1.35)
-            x0, x1, y1 = 180, PW - 20, y + h - 8
-            cv2.line(img, (x0, y1), (x1, y1), LINE, 1)
-            for i, v in enumerate(rise):
-                x = int(x0 + i * (x1 - x0) / 24)
-                cv2.rectangle(img, (x, int(y1 - min(v, top) / top * (h - 30))), (x + 5, y1), CYAN, -1)
-            gy = int(y1 - s["height"] / top * (h - 30))
-            cv2.line(img, (x0, gy), (x1, gy), AMBER, 1, cv2.LINE_AA)
-            if rise:
-                pen.text(img, f"avg {np.mean(rise):.0f} ± {np.std(rise):.0f} mm", x1, y - 2, 12, INK, "Mono", "r")
-        else:
-            for i, (n, v) in enumerate(zip(("M1 front", "M2 left", "M3 back", "M4 right"), s["motors"])):
-                yy = y + 8 + i * 32
-                pen.text(img, n, 18, yy, 13, DIM)
-                x0, x1 = 100, 300
-                cv2.rectangle(img, (x0, yy + 3), (x1, yy + 13), CARD, -1)
-                z = x0 + int((0 + 20) / 65 * (x1 - x0))
-                e = x0 + int((np.clip(v, -20, 45) + 20) / 65 * (x1 - x0))
-                cv2.rectangle(img, (min(z, e), yy + 3), (max(z, e), yy + 13), CYAN, -1)
-                cv2.line(img, (z, yy), (z, yy + 16), INK, 1)
-                pen.text(img, f"{v:+.1f}°", PW - 20, yy, 14, INK, "Mono", "r")
+        self.spots = []
+        for r, items in enumerate(rows):
+            y = VH + (12 + 46 * r if len(rows) > 1 else 36)
+            w = [self.width(i) for i in items]
+            gap = min(26, max(6, (VW - 28 - sum(w)) // max(1, len(items) - 1)))
+            x = 14
+            for item, wide in zip(items, w):
+                if item[0] == "tab":
+                    _, k, text, on, col = item
+                    code = ord(k) if isinstance(k, str) else k
+                    fill = col if on or self.hot(code) else CARD
+                    cv2.rectangle(img, (x, y - 2), (x + wide - 10, y + 30), fill, -1)
+                    cv2.rectangle(img, (x, y - 2), (x + wide - 10, y + 30), col if on else LINE, 1, cv2.LINE_AA)
+                    ink = BACK if on or self.hot(code) else INK
+                    self.pen.text(img, NAMES.get(code, k), x + 9, y + 5, 12, ink if on else AMBER, "Mono-Bold")
+                    self.pen.text(img, text, x + 9 + self.key_width(k) + 9, y + 4, 15, ink, "-Bold")
+                    self.spots.append((x, y - 2, x + wide - 10, y + 30, code))
+                else:
+                    xx = x
+                    for k in item[1]:
+                        xx = self.cap(img, xx, y, k) + 5
+                    xx += self.pen.text(img, item[2], xx, y + 5, 14, DIM) + 5
+                    if item[3]:
+                        self.pen.text(img, item[3], xx, y + 4, 15, INK, "Mono-Bold")
+                x += wide + gap
 
     def click(self, x, y):
-        for bx, by, w, h, key in self.buttons:
-            if bx <= x <= bx + w and by <= y <= by + h:
-                self.pressed = ((bx, by), time.time())
-                return key
+        for x0, y0, x1, y1, k in reversed(self.spots):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                self.press(k)
+                return k
         return None
+
+
+ARROWS = {0xFF52: UP, 0xFF54: DOWN, 0xFF51: LEFT, 0xFF53: RIGHT}
+
+
+def read_key(cv2):
+    """waitKey, with our own codes for the arrow keys. 255 = nothing."""
+    k = cv2.waitKeyEx(1)
+    if k < 0:
+        return 255
+    k &= 0xFFFFFF
+    if k & 0xFFFF in ARROWS:
+        return ARROWS[k & 0xFFFF]
+    if k in (0xFF8D, 10):                          # Enter on the number pad
+        return 13
+    if 0xFFB0 <= k <= 0xFFB9:                      # digits on the number pad
+        return k - 0xFFB0 + ord("0")
+    if k in (0xFFAB, 0xFFAD):                      # + and - on the number pad
+        return ord("+" if k == 0xFFAB else "-")
+    if k > 255:                                    # shift, ctrl, F1...: not ours
+        return 255
+    return ord(chr(k).lower())
 
 
 def window_process(shm_name, states, keys):
@@ -416,42 +425,39 @@ def window_process(shm_name, states, keys):
     cv2.setNumThreads(1)
     shm = shared_memory.SharedMemory(name=shm_name)
     frame = np.ndarray((H, W), np.uint8, shm.buf)
-    pen = Pen(); video, panel = Video(pen), Panel(pen)
-    flags = cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO | cv2.WINDOW_GUI_NORMAL
-    size = float(os.environ.get("BUDDY_SCALE", "1.0"))
-    for name, w, h, x in (("Ball Buddy - camera", VW, VH + BAR, 0), ("Ball Buddy - controls", PW, PH, int(VW * size) + 8)):
-        cv2.namedWindow(name, flags)
-        cv2.resizeWindow(name, int(w * size), int(h * size))
-        cv2.moveWindow(name, x, 0)
+    video = Video(Pen())
+    name, size = "Ball Bouncing Buddy", float(os.environ.get("BUDDY_SCALE", "0.95"))
+    cv2.namedWindow(name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO | cv2.WINDOW_GUI_NORMAL)
+    # no moveWindow: a fixed place can lie outside the screen (it did, 24 Dec); the desktop finds a visible one
+    cv2.resizeWindow(name, int(VW * size), int((VH + BAR) * size))
 
     def mouse(ev, x, y, *_):
         if ev == cv2.EVENT_LBUTTONDOWN:
-            k = panel.click(x, y)
+            k = video.bar.click(x, y)
             if k:
-                keys.put(ord(k))
-    cv2.setMouseCallback("Ball Buddy - controls", mouse)
-    fps, t0, n = 0.0, time.time(), 0
-    state, last_panel = None, 0.0
+                keys.put(k)
+            elif y < VH:
+                keys.put(("click", int(x / S), int(y / S)))
+    cv2.setMouseCallback(name, mouse)
+    fps, t0, n, shown = 0.0, time.time(), 0, False
     while True:
         try:
             state = states.get(timeout=0.03)
             if state.get("quit"):
                 break
-            cv2.imshow("Ball Buddy - camera", video.draw(frame.copy(), state, fps))
-            n += 1
-            if time.time() - last_panel > 0.09:              # the panel needs only 10 pictures a second
-                last_panel = time.time()
-                cv2.imshow("Ball Buddy - controls", panel.draw(state))
+            cv2.imshow(name, video.draw(frame.copy(), state, fps))
+            n, shown = n + 1, True
         except queue.Empty:
             pass
         except Exception as e:                                # a drawing mistake must never stop the machine
             print("Display:", repr(e))
         if time.time() - t0 > 1:
             fps, t0, n = n / (time.time() - t0), time.time(), 0
-        k = cv2.waitKey(1) & 0xFF
+        k = read_key(cv2)
         if k != 255:
+            video.bar.press(k)
             keys.put(k)
-        if n > 2 and cv2.getWindowProperty("Ball Buddy - camera", cv2.WND_PROP_VISIBLE) < 1:
+        if shown and cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1:
             break                                            # closed with the X button
     cv2.destroyAllWindows()
     del frame, video

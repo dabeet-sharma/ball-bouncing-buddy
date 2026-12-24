@@ -1,0 +1,26 @@
+{
+  "front_edge": "bottom",
+  "right_edge": "left",
+  "mm_per_px": 0.213,
+  "dark_pct": 82,
+  "dark": true,
+  "min_r": 6,
+  "max_r": 200,
+  "exposure": 80,
+  "trim_roll": 0.0,
+  "trim_pitch": 0.0,
+  "gain": 1.0,
+  "down_deg": 54.0,
+  "motor_max": 41.0,
+  "work_lift": 36.0,
+  "r_rest_px": null,
+  "bounce_extra": 113.3,
+  "bounce_level": [
+    0.489,
+    1.922
+  ],
+  "best_hits": 187,
+  "bounce_height": 500.0,
+  "bounce_goal": 500,
+  "start_wait": 58.0
+}

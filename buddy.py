@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Ball Bouncing Buddy - balancing and bouncing in one program, with two windows.
+"""Ball Bouncing Buddy - the whole machine in one program and one window.
 
 Run:  python3 buddy.py
-  Camera window: the annotated picture.    Controls window: click the buttons (or use the keys).
 
-  n  balance      0-5 middle, circle, square, triangle, star, figure 8    [ ] size   , . speed   u/j plate height
-  m  bounce       b   start by itself / stop      6-9 height 120, 200, 350, 500 mm (u/j = small steps)
-                  a   repeat: start again by itself after a miss or when finished    [ ] stop after N hits
-                  or lift the ball 15-20 cm above the middle and drop it
-  both            space pause   + - balance strength   < > ball darkness   c save   q quit (plate goes down)
+  1. Calibration: it raises the plate, finds the bottom, the top, and checks the tilt. You confirm each step.
+     (S on the start screen uses the last calibration.)
+  2. BALANCE: put the ball on the plate, choose a shape.
+  3. BOUNCE: press B and it starts by itself, or lift the ball 15-20 cm above the middle and drop it.
+
+All keys are shown at the bottom of the window and can be clicked:  arrow up / down = height,  + / - = size or number
+of hits,  arrow left / right = speed,  h = more controls,  q = quit (the plate goes down).
 
 Self start: the ball rests on the plate, so one push only makes it hop a few mm. The plate pushes it up,
 drops away, lets it bounce once by itself, and hits it again just as it comes down. That is high enough
@@ -21,12 +22,11 @@ import numpy as np
 import balance as B
 import bounce as K
 import control as C
-from bounce_tools import TimedTeensy
-from ui import Link
+from ui import Link, UP, DOWN, LEFT, RIGHT, CYAN, AMBER, GREEN, RED, VIOLET
 
 G = K.G
 HEIGHT_MIN, HEIGHT_MAX = 80.0, 500.0
-PRESETS = {"6": 120.0, "7": 200.0, "8": 350.0, "9": 500.0}
+PRESETS = {"1": 120.0, "2": 200.0, "3": 350.0, "4": 500.0}
 PLATE_TOP = 32.0                                    # mm above level, highest point of a hit
 PLATE_SPEED_MAX = 480.0                             # mm/s at contact, for the tall bounces
 SIDE_MAX = 88.0                                     # mm from the middle: further out it is not hit any more
@@ -50,7 +50,7 @@ class Buddy:
         self.lift.goal = self.work_lift
         self.mode, self.phase, self.paused, self.running = "BALANCE", "BALANCE", False, True
         self.tilt, self.ball_r, self.fps = [0.0, 0.0], None, 0.0
-        self.busy_until, self.note, self.msg = 0.0, "", ""
+        self.busy_until, self.note, self.msg, self.sorry = 0.0, "", "", 0.0
         # bouncing
         self.height = float(np.clip(cfg.get("bounce_height", 120.0), HEIGHT_MIN, HEIGHT_MAX))
         self.goal, self.auto, self.armed = int(cfg.get("bounce_goal", 0)), False, False
@@ -70,7 +70,7 @@ class Buddy:
         m = B.plate_to_motors(1.0, 0.0, K.BASE_LIFT)
         self.deg_per_deg = 1.0 / (m[2] - m[0])                 # plate tilt per degree of difference between two arms
         self.landings, self.rises = deque(maxlen=40), deque(maxlen=60)
-        self.view = {}
+        self.view, self.help, self.again = {}, False, False
 
     # ---------------- balancing ----------------
     def control(self, dt, seen, trust, cap_deg):
@@ -114,7 +114,8 @@ class Buddy:
         self.ctl.applied(*self.tilt, dt)
         self.phase = ("PAUSED" if self.paused else "looking for the ball" if not self.ctl.est
                       else "holding still" if self.ctl.resting else self.path.name)
-        self.msg = "" if self.ctl.est or self.paused else "PUT THE BALL ON THE PLATE"
+        self.msg = ("TO BOUNCE, CALIBRATE FIRST: PRESS K" if now - self.sorry < 4 else
+                    "" if self.ctl.est or self.paused else "PUT THE BALL ON THE PLATE")
         self.view = dict(ball=ball, xy=self.ctl.est, z=None, lift=self.lift.x)
 
     # ---------------- bouncing ----------------
@@ -205,7 +206,7 @@ class Buddy:
               and t.timed(QUICK_UP, roll, pitch, top) and t.timed(QUICK_DOWN, 0, 0, low))
         if not ok:
             t.cmd("X"); self.armed = self.auto = False
-            print("Not enough range to start by itself. Run range_finder.py."); return
+            print("Not enough range to start by itself. Press k to calibrate again."); return
         first = (QUICK_UP + QUICK_DOWN + self.start_wait) / 1000.0
         self.busy_until = now + first + (QUICK_UP + QUICK_DOWN) / 1000.0 + 0.004
         self.phase, self.hits, self.self_started, self.start_top = "AIR", 0, True, 0.0
@@ -380,8 +381,8 @@ class Buddy:
         if mode == self.mode:
             return
         if mode == "BOUNCE" and (self.t.suspect or not bounce_range_ok()):
-            self.msg = "NOT ENOUGH RANGE: RUN range_finder.py"
-            print("Bouncing needs a good range measurement. Run range_finder.py first.")
+            self.sorry = now
+            print("Bouncing needs a finished calibration with enough range. Press k to calibrate.")
             return
         if self.phase == "AIR" and self.hits:
             self.end_run(now, "stopped")
@@ -395,31 +396,33 @@ class Buddy:
 
     def key(self, k, now):
         ch, cfg, bal = chr(k), self.cfg, self.mode == "BALANCE"
+        up = 1 if k == UP or ch == 'u' else -1 if k == DOWN or ch == 'j' else 0
+        more = 1 if ch in '+=]' else -1 if ch in '-_[' else 0
+        fast = 1 if k == RIGHT or ch == '.' else -1 if k == LEFT or ch == ',' else 0
+        clip = lambda v, lo, hi: round(max(lo, min(hi, v)), 2)
         if ch == 'q': self.running = False
+        elif ch == 'h': self.help = not self.help
         elif ch == 'n': self.set_mode("BALANCE", now)
         elif ch == 'm': self.set_mode("BOUNCE", now)
+        elif ch == 'k':
+            if self.phase != "AIR":
+                self.again, self.running = True, False
         elif ch == ' ':
             self.paused = not self.paused
             if self.paused and self.phase in ("AIR", "HAND"): self.end_run(now, "paused")
             if self.paused: self.armed = self.auto = False
-        elif ch in '+=': cfg["gain"] = round(min(3.0, cfg["gain"] + 0.1), 2)
-        elif ch in '-_': cfg["gain"] = round(max(0.1, cfg["gain"] - 0.1), 2)
-        elif ch == '<': cfg["dark_pct"] = max(40, cfg["dark_pct"] - 1)
-        elif ch == '>': cfg["dark_pct"] = min(97, cfg["dark_pct"] + 1)
-        elif ch == 'c': self.save(); print("Settings saved.")
+        elif ch in 'gt': cfg["gain"] = clip(cfg["gain"] + (0.1 if ch == 't' else -0.1), 0.1, 3.0)
+        elif ch in 'fv': cfg["dark_pct"] = int(clip(cfg["dark_pct"] + (1 if ch == 'v' else -1), 40, 97))
+        elif ch in 'wszx':
+            n = "trim_roll" if ch in 'ws' else "trim_pitch"
+            cfg[n] = clip(cfg[n] + (0.1 if ch in 'wx' else -0.1), -2.0, 2.0)
         elif bal:
             if ch in C.SHAPES: self.path.choose(ch)
             elif ch == '0': self.path.choose(None)
-            elif ch == 'f': self.path.learned = {}; print("Forgot the learned shape corrections.")
-            elif ch == 'u': self.lift.goal = self.work_lift = min(self.lift_top, self.lift.goal + 1.0)
-            elif ch == 'j': self.lift.goal = self.work_lift = max(0.0, self.lift.goal - 1.0)
-            elif ch == ']': self.path.size = min(C.SIZE_MAX, 0.9 * 240 * B.view_scale(cfg, self.lift.x), self.path.size + 2.0)
-            elif ch == '[': self.path.size = max(C.SIZE_MIN, self.path.size - 2.0)
-            elif ch == '.': self.path.speed = round(min(C.SPEED_MAX, self.path.speed + 0.1), 1)
-            elif ch == ',': self.path.speed = round(max(C.SPEED_MIN, self.path.speed - 0.1), 1)
-            elif ch in 'wszx':
-                n = "trim_roll" if ch in 'ws' else "trim_pitch"
-                cfg[n] = round(max(-2.0, min(2.0, cfg[n] + (0.1 if ch in 'wx' else -0.1))), 2)
+            elif ch == 'l': self.path.learned = {}
+            elif up: self.lift.goal = self.work_lift = clip(self.lift.goal + up, 0.0, self.lift_top if not self.t.suspect else 0.0)
+            elif more: self.path.size = clip(self.path.size + 2 * more, C.SIZE_MIN, min(C.SIZE_MAX, 0.9 * 240 * B.view_scale(cfg, self.lift.x)))
+            elif fast: self.path.speed = round(max(C.SPEED_MIN, min(C.SPEED_MAX, self.path.speed + 0.1 * fast)), 1)
         else:
             if ch == 'b':
                 if self.phase == "AIR" or self.armed:
@@ -429,15 +432,38 @@ class Buddy:
                 elif not self.paused:
                     self.armed, self.start_try = True, 0
                     if self.phase == "HAND": self.go_ready(now)
-            elif ch == 'a':
-                self.auto = not self.auto
+            elif ch == 'a': self.auto = not self.auto
             elif ch in PRESETS: self.height = PRESETS[ch]
-            elif ch == 'u': self.height = min(HEIGHT_MAX, self.height + (10.0 if self.height < 200 else 20.0))
-            elif ch == 'j': self.height = max(HEIGHT_MIN, self.height - (10.0 if self.height <= 200 else 20.0))
-            elif ch in '[]':
+            elif up: self.height = clip(self.height + up * (10 if self.height + up < 200 else 20), HEIGHT_MIN, HEIGHT_MAX)
+            elif more:
                 i = GOALS.index(self.goal) if self.goal in GOALS else 0
-                self.goal = GOALS[max(0, min(len(GOALS) - 1, i + (1 if ch == ']' else -1)))]
+                self.goal = GOALS[max(0, min(len(GOALS) - 1, i + more))]
             cfg["bounce_height"], cfg["bounce_goal"] = self.height, self.goal
+
+    def controls(self, bal):
+        """What the bottom of the window shows."""
+        cfg = self.cfg
+        tabs = [("tab", "n", "BALANCE", bal, CYAN), ("tab", "m", "BOUNCE", not bal, AMBER)]
+        end = [("keys", ("h",), "more", ""), ("keys", ("q",), "quit", "")]
+        pause = ("tab", " ", "GO ON" if self.paused else "PAUSE", self.paused, AMBER)
+        if bal:
+            now = self.path.next_key or "0"
+            shapes = [("tab", k, name, now == k, VIOLET) for k, name in
+                      (("0", "middle"), ("1", "circle"), ("2", "square"), ("3", "triangle"), ("4", "star"), ("5", "figure 8"))]
+            return [tabs + shapes,
+                    [("keys", (DOWN, UP), "height", f"{self.lift.goal:.0f} mm"), ("keys", ("-", "+"), "size", f"{self.path.size:.0f} mm"),
+                     ("keys", (LEFT, RIGHT), "speed", f"x{self.path.speed:.1f}"), pause] + end]
+        go = self.phase == "AIR" or self.armed
+        return [tabs + [("tab", "b", "STOP" if go else "START BY ITSELF", True, RED if go else GREEN)]
+                + [("tab", k, f"{mm:.0f} mm", abs(self.height - mm) < 1, AMBER) for k, mm in PRESETS.items()],
+                [("keys", (DOWN, UP), "height", f"{self.height:.0f} mm"), ("keys", ("-", "+"), "stop after", f"{self.goal} hits" if self.goal else "never"),
+                 ("tab", "a", "REPEAT ON" if self.auto else "REPEAT OFF", self.auto, GREEN), pause] + end]
+
+    def more_controls(self):
+        cfg = self.cfg
+        return [("gt", "balance strength", f"{cfg['gain']:.1f}"), ("fv", "ball darkness", f"{cfg['dark_pct']} %"),
+                ("sw", "level, to the back", f"{cfg['trim_roll']:+.1f}°"), ("zx", "level, to the right", f"{cfg['trim_pitch']:+.1f}°"),
+                ("l", "forget learned shapes", ""), ("k", "calibrate again (take the ball off)", ""), ("h", "close this", "")]
 
     def save(self):
         self.cfg["work_lift"] = self.work_lift if not self.t.suspect else self.cfg["work_lift"]
@@ -479,9 +505,10 @@ class Buddy:
                     s["path"] = [px(self.path.r * a, self.path.r * b) for a, b in (f(i / 90) for i in range(90))]
             if not ball or self.ctl.rejected:
                 s["ghost"] = (*px(*self.ctl.est[:2]), B.expected_radius(self.lift.x, cfg))
-        s["keys"] = ([("n/m", "balance/bounce"), ("0-5", "shape"), ("[ ]", "size"), (", .", "speed"), ("u/j", "height"), ("space", "pause"), ("q", "quit")]
-                     if bal else
-                     [("n/m", "balance/bounce"), ("b", "start/stop"), ("6-9", "height"), ("u/j", "fine"), ("a", "repeat"), ("[ ]", "goal"), ("q", "quit")])
+        s["bar"] = self.controls(bal)
+        s["help"] = self.more_controls() if self.help else None
+        if not bal:
+            s["dots"] = [px(x, y, K.BASE_LIFT) for x, y in list(self.landings)[-20:]]
         return s
 
     def run(self):
@@ -541,14 +568,150 @@ def open_log():
     return f
 
 
-def use_our_windows(link):
-    """The start-up steps in balance.py draw with OpenCV; show them in our windows instead."""
+KEYS = {"yes": ("tab", 13, "YES / NEXT", True, GREEN), "stop": ("tab", " ", "STOP", True, RED),
+        "move": ("keys", (DOWN, UP), "move the arms", ""), "quit": ("keys", ("q",), "quit", "")}
+
+
+def use_our_window(link):
+    """The start-up steps in balance.py draw with OpenCV; show them in our window instead."""
     def put(vis, lines, **_):
         link.lines = [str(s) for s in lines]
-    B.put = put
-    cv2.imshow = lambda name, vis: link.send(vis if vis.ndim == 2 else vis[:, :, 0], {"lines": link.lines})
-    cv2.waitKey = link.key
+
+    def imshow(name, vis):
+        first = link.lines[0] if link.lines else ""
+        if link.bar:
+            bar = link.bar
+        elif first.endswith("?"):
+            bar = [KEYS["yes"], KEYS["move"], KEYS["quit"]]
+        elif first.startswith("Camera setup"):
+            bar = [KEYS["quit"]]
+        else:
+            bar = [KEYS["stop"]]
+        link.send(vis if vis.ndim == 2 else vis[:, :, 0], {"lines": link.lines, "step": link.step, "bar": [bar]})
+    link.bar = link.step = None
+    B.put, cv2.imshow, cv2.waitKey = put, imshow, link.key
     cv2.namedWindow = cv2.destroyAllWindows = lambda *a: None
+    cv2.setMouseCallback = lambda name, f, param=None: setattr(link, "on_click", lambda x, y: f(cv2.EVENT_LBUTTONDOWN, x, y, 0, param))
+
+
+def ask(t, cap, link, lines, bar, answers):
+    """Show a card and wait for one of the keys in 'answers'."""
+    link.bar = bar
+    try:
+        while True:
+            B.show(cap, lines)
+            if t.up:
+                t.all_to(t.above_rest)                        # keep holding the plate
+            t.messages()
+            k = link.key()
+            if k in answers:
+                return k
+    finally:
+        link.bar = None
+
+
+STEPS = 5
+TOP_MAX = 44.0                                                # degrees, just inside the Teensy's 45
+TOP_MARGIN = 3.0                                              # stay this far below the top you found
+
+
+def calibrate(t, cap, cfg, link):
+    """Measure the range together with the user. -> None if all went well, otherwise what went wrong."""
+    def step(n, title):
+        link.step = (n, STEPS, title)
+        print(f"Calibration {n} of {STEPS}: {title}")
+    try:
+        if not t.up:
+            step(1, "horizontal")
+            if not B.raise_to_level(t, cap, cfg):
+                return "Stopped."
+        step(2, "the bottom")
+        if not B.find_touchdown(t, cap, cfg):
+            return "The bottom was not measured."
+        step(3, "back up")
+        level = t.zero_at
+        if not B.move_all(t, level, cap) or not B.jog(t, cap, ["Are the cranks horizontal again?", "If not, correct it with ↑ and ↓, then press Enter"],
+                                                      0.0, level + 15, step=0.5):
+            return "Stopped."
+        slip = t.above_rest - level
+        t.set_zero()
+        if abs(slip) > 1.5:
+            cfg["down_deg"] = None                            # that measurement can't be trusted
+            return f"The arms came back {abs(slip):.1f}° off: a motor skips steps, or a crank slips."
+        step(4, "the top")
+        level = t.zero_at
+        if cfg["motor_max"]:                                  # close to the last top, the rest is yours
+            if not B.move_all(t, level + max(0.0, min(TOP_MAX, cfg["motor_max"] + TOP_MARGIN) - 8.0), cap, "Press Space if anything is about to touch"):
+                print("Stopped early: go on from here.")
+        if not B.jog(t, cap, ["Is this the highest safe point?", "Go up with ↑, stop before anything touches, then press Enter"], level, level + TOP_MAX):
+            return "The top was not measured."
+        top = t.above_rest - level
+        if not B.move_all(t, level, cap):
+            return "Stopped."
+        if top < 10.0:
+            return f"Only {top:.0f}° up. Something is blocking the arms."
+        step(5, "tilt check")
+        B.MOTOR_MAX = top - TOP_MARGIN
+        lift = B.highest_lift()
+        while lift >= 0:
+            r = B.MAX_TILT
+            ring = [(r * math.sin(a), r * math.cos(a), lift, 0.25) for a in np.linspace(0, 2 * math.pi, 33)[1:]]
+            ok = B.smooth_moves(t, cap, [(0, 0, lift, 0.6 + lift / 10), (0, r, lift, 1.0)] + ring, title="Tilting all the way round", ease=False)
+            B.smooth_moves(t, cap, [(0, 0, lift, 1.0)], can_stop=False, title="Back to level")
+            if ok:
+                cfg["motor_max"], cfg["work_lift"], t.suspect = round(B.MOTOR_MAX, 1), lift, False
+                B.save_cfg(cfg)
+                print(f"Calibrated: bottom {cfg['down_deg']:.0f}°, top {top:.0f}°, working height {lift:.0f} mm.")
+                return None
+            lift -= 5
+            B.MOTOR_MAX = max(B.plate_to_motors(0, r, max(lift, 0))[3], 10.0) + 0.5
+        return "It binds even at level height. Check the joints."
+    finally:
+        link.step = None
+
+
+def start(t, cap, cfg, link):
+    """Start screen, calibration. -> True when the machine is ready."""
+    if not cfg["front_edge"] and not B.camera_setup(cap, cfg):
+        return False
+    old = bool(cfg["down_deg"] and cfg["motor_max"])
+    while True:
+        bar = [("tab", 13, "CALIBRATE AND START", True, GREEN)]
+        if old:
+            bar.append(("tab", "s", "USE LAST CALIBRATION", False, CYAN))
+        bar += [("tab", "c", "CAMERA SETUP", False, CYAN), KEYS["quit"]]
+        k = ask(t, cap, link, ["Ready to start?", "Plate resting on the towers, no ball on it, 48 V on"], bar,
+                (13, ord('q'), ord('c')) + ((ord('s'),) if old else ()))
+        if k == ord('q'):
+            return False
+        if k == ord('c'):
+            B.camera_setup(cap, cfg)
+            continue
+        break
+    if k == ord('s'):
+        if not B.raise_to_level(t, cap, cfg):
+            return False
+        if not t.suspect:
+            return True
+        k = ask(t, cap, link, ["The last calibration does not fit any more", "It needs a new one before it can bounce"],
+                [("tab", 13, "CALIBRATE", True, GREEN), KEYS["quit"]], (13, ord('q')))
+        if k == ord('q'):
+            return False
+    return finish_calibration(t, cap, cfg, link)
+
+
+def finish_calibration(t, cap, cfg, link):
+    why = calibrate(t, cap, cfg, link)
+    if why is None:
+        return True
+    print("Calibration:", why)
+    t.suspect = True
+    if not t.up or t.above_rest != t.zero_at:                 # not at level: only the way down is left
+        ask(t, cap, link, ["Calibration stopped", why, "The plate will go down now"], [("tab", 13, "OK", True, AMBER)], (13, ord('q')))
+        return False
+    k = ask(t, cap, link, ["Calibration not finished", why, "You can still balance the ball at this height"],
+            [("tab", 13, "BALANCE ONLY", True, CYAN), KEYS["quit"]], (13, ord('q')))
+    return k == 13
 
 
 def main():
@@ -557,35 +720,35 @@ def main():
     ap.add_argument("--port", default="/dev/ttyACM0")
     args = ap.parse_args()
     cfg = B.load_cfg()
-    if not cfg["front_edge"]:
-        sys.exit("Run balance.py once first (camera setup).")
     B.MOTOR_MAX = cfg["motor_max"] or B.MOTOR_MAX
-    print(__doc__)
-    t = TimedTeensy(args.port, False)
+    t = B.Teensy(args.port)
     cap = B.open_camera(args.cam, B_W, B_H, cfg["exposure"])
     link = Link()
-    use_our_windows(link)
-    log = open_log()
+    use_our_window(link)
+    log = None
     try:
-        go = 255
-        while go not in (10, 13, ord('q')):
-            B.show(cap, ["READY TO START?", "Plate resting on the towers, nothing on it, 48 V ON", "Then press Enter or YES"])
-            go = link.key()
-        if go == ord('q'):
-            return
-        if B.raise_to_level(t, cap, cfg):
+        ready = start(t, cap, cfg, link)
+        while ready:
+            log = log or open_log()
             buddy = Buddy(t, cap, cfg, link, log)
             try:
                 buddy.run()
             finally:
                 buddy.save()
+            ready = False
+            if buddy.again:                                   # k: calibrate again
+                B.smooth_moves(t, cap, [(0, 0, t.last_pose[2], 0.7), (0, 0, 0, 2.5)], can_stop=False, title="Going to level")
+                k = ask(t, cap, link, ["Take the ball off the plate", "Then press Enter to calibrate"], [("tab", 13, "CALIBRATE", True, GREEN), KEYS["quit"]], (13, ord('q')))
+                ready = k == 13 and finish_calibration(t, cap, cfg, link)
     except KeyboardInterrupt:
         pass
     finally:
-        log.close()
+        if log:
+            log.close()
         t.cmd("X"); time.sleep(0.05)
         try:
-            B.finish(t, cap, cfg)
+            if t.zero_at or t.above_rest:                     # it has moved: put it down
+                B.finish(t, cap, cfg)
         finally:
             link.close()
 
