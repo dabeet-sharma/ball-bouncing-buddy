@@ -1,4 +1,4 @@
-// Ball Bouncer - Teensy 4.1 firmware v3
+// Ball Bouncer - Teensy 4.1 firmware v3.1 (smoother streaming)
 // Two ways to move, both keep all 4 motors together so the plate never twists:
 //
 //   STREAMING (balancing):  M a1 a2 a3 a4
@@ -22,7 +22,7 @@
 // ---- wiring ----
 const int STEP_PIN[4] = {6, 2, 4, 8};   // M1 front, M2 left, M3 back, M4 right
 const int DIR_PIN[4]  = {5, 1, 3, 7};
-const int SIGN[4]     = {1, 1, 1, 1};
+const int SIGN[4]     = {-1, -1, -1, -1};   // all 4 motors turned the wrong way with +1 (24 Dec 2026)
 
 // ---- safety limits ----
 const float MIN_DEG       = -20.0f;
@@ -37,6 +37,8 @@ const float STEPS_PER_DEG = 25600.0f * 5.0f / 360.0f;   // 355.6 steps per outpu
 const uint32_t TICK_US = 4;                             // 250 kHz timer -> up to 125k steps/s
 const float VMAX = VMAX_DEG_S * STEPS_PER_DEG * TICK_US * 1e-6f;
 const float ACC  = ACC_DEG_S2 * STEPS_PER_DEG * TICK_US * 1e-6f * TICK_US * 1e-6f;
+const float PACE = 2.0f;                // streaming: spread each move over 2x the time between commands,
+                                        // so the motors glide instead of stopping between commands
 const int DIR_WAIT_TICKS = 2;           // DIR change -> wait 8 us before stepping (DM542 needs 5)
 
 // ---- state ----
@@ -59,6 +61,9 @@ volatile bool doneFlag = false;
 
 IntervalTimer stepTimer;
 uint32_t lastCmdMs = 0;
+uint32_t lastMUs = 0;                   // time of the last M command
+float    cmdGapUs = 10000.0f;           // smoothed time between M commands
+volatile int32_t paceLeft = 0;          // ticks left to reach the streaming target
 
 // one step toward 'want' if needed; returns nothing
 inline void stepToward(int i, long want) {
@@ -121,6 +126,7 @@ void stepISR() {
     float a = fabsf(err[i]);
     if (a >= 1.0f) T = fmaxf(T, a / fminf(VMAX, sqrtf(2.0f * ACC * a)));
   }
+  if (paceLeft > 0) { if (T > 0.0f) T = fmaxf(T, (float)paceLeft); paceLeft--; }
   for (int i = 0; i < 4; i++) {
     if (justLow[i]) continue;
     if (T <= 0.0f && fabsf(vel[i]) < 0.02f) { vel[i] = 0; frac[i] = 0; continue; }
@@ -168,7 +174,11 @@ void handleLine(char *s) {
   if (s[0] == 'M') {
     if (!parse4(s + 1, a)) { Serial.println("ERR format"); return; }
     const char *e = checkPose(a); if (e) { Serial.println(e); return; }
+    uint32_t nowUs = micros(), gap = nowUs - lastMUs;
+    lastMUs = nowUs;
+    if (gap > 2000 && gap < 40000) cmdGapUs += 0.2f * ((float)gap - cmdGapUs);
     noInterrupts();
+    paceLeft = (int32_t)(PACE * cmdGapUs / TICK_US);
     qLen = 0; timedActive = false;                       // streaming cancels timed moves
     for (int i = 0; i < 4; i++) tgtSteps[i] = lroundf(a[i] * STEPS_PER_DEG);
     interrupts();
