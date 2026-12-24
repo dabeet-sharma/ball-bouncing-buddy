@@ -30,12 +30,18 @@ UP_MS, DOWN_MS = 80.0, 110.0 # the hit: up, and back down
 CAM_LATENCY = 0.025          # s from the picture being taken to having it here
 SEND_LATENCY = -0.004        # s, start of the hit (measured 24 Dec: contact came 8 ms after the fastest moment)
 PLATE_SPEED_MAX = 250.0      # mm/s at contact
+HEIGHT_SCALE = 1.055         # heights looked this much too big (gravity measured 10350 instead of 9810, 218 flights)
+DRAG = 0.131e-3              # air drag on a 40 mm, 2.7 g ball: slows it by DRAG * speed^2 (1/mm)
 TILT_MAX = 4.0               # degrees, to steer the ball
 BOUNCINESS = 0.79            # speed out / speed in on a still plate (first guess, then measured)
-GRIP = 0.85                  # sideways speed that survives a bounce (measured)
-TILT_WORKS = 0.65            # part of the asked tilt that really acts on the ball (measured)
-LEAN_X, LEAN_Y = -0.010, -0.025   # the camera leans: mm sideways per mm of height (measured from 27 flights)
-STEER = 0.7                  # how much of the way back to the middle to aim for in one bounce
+# Steering. 315 hits (24 Dec) show that sideways speed mostly dies or even turns round in a bounce, and that a tilt
+# acts at only a third. The old gains (1.3 and 1.1) over-corrected: the ball zig-zagged. These stay calm for every
+# behaviour that fits the logs, not only the most likely one.
+GRIP = 0.10                  # sideways speed that survives a bounce
+TILT_WORKS = 0.35            # part of the asked tilt that really acts on the ball
+STEER_SPEED, STEER_POS = 0.6, 2.1   # tilt per sideways speed, and per distance from the middle / flight time
+LEARN_LEVEL = 0.06           # how fast the true level is learned from the bounces
+LEAN_X, LEAN_Y = -0.0105, -0.0264   # the camera leans: mm sideways per mm of height (measured from 27 flights)
 
 
 # ---------------- seeing the ball in 3D ----------------
@@ -56,7 +62,7 @@ def fit_circle(gray, mask, cx, cy, r, reach):
             c += step
             if np.abs(step).max() < 0.02:
                 break
-        if not 15 < c[2] < 200:
+        if not 10 < c[2] < 200:
             return None
     v = pts - c[:2]
     d = np.hypot(v[:, 0], v[:, 1])
@@ -113,9 +119,10 @@ class Eye:
         if self.last is not None and np.abs(now - self.last).max() < 60:
             self.move = 0.5 * self.move + 0.5 * (now - self.last) / (self.misses + 1)
         self.last, self.misses = now, 0
-        dist = math.sqrt((self.f20 / b[2]) ** 2 + 400.0)
+        seen = math.sqrt((self.f20 / b[2]) ** 2 + 400.0)            # distance as calibrated for x and y
+        dist = seen / HEIGHT_SCALE
         h, w = gray.shape
-        x, y = B.ball_to_plate_mm(b[0], b[1], w, h, cfg, dist - B.CAM_TO_BALL)
+        x, y = B.ball_to_plate_mm(b[0], b[1], w, h, cfg, seen - B.CAM_TO_BALL)
         return x, y, dist, b
 
 
@@ -139,7 +146,9 @@ class Flight:
         t0 = p[-1, 0]
         t = p[:, 0] - t0
         a = np.column_stack([np.ones_like(t), t])
-        rhs = np.column_stack([p[:, 3] + G * t * t / 2, p[:, 1], p[:, 2]])
+        v = (p[-1, 3] - p[0, 3]) / (t[-1] - t[0])
+        g = G + DRAG * v * abs(v)                             # air drag: slows it on the way up and on the way down
+        rhs = np.column_stack([p[:, 3] + g * t * t / 2, p[:, 1], p[:, 2]])
         s, *_ = np.linalg.lstsq(a, rhs, rcond=None)
         miss = float(np.sqrt(np.mean((a @ s[:, 0] - rhs[:, 0]) ** 2)))
         return t0, s[0, 0], s[1, 0], s[0, 1], s[1, 1], s[0, 2], s[1, 2], miss
@@ -162,18 +171,23 @@ def landing(curve, z):
     return t0 + dt, x + vx * dt, y + vy * dt, math.sqrt(q), vx, vy
 
 
-def plan_hit(land, height, bounce, level=(0.0, 0.0), extra=0.0):
+def speed_for(height):
+    """Speed (mm/s) at which the ball must leave to rise 'height' mm through the air."""
+    return math.sqrt(G / DRAG * (math.exp(2 * DRAG * height) - 1.0))
+
+
+def plan_hit(land, height, bounce, level=(0.0, 0.0), extra=0.0, top_speed=PLATE_SPEED_MAX):
     """extra: plate speed added because earlier bounces came out too low (mm/s, learned).
     level: how far the plate is off true level (roll, pitch in degrees), learned from earlier bounces.
     -> plate speed at contact, stroke, roll, pitch to send the ball 'height' mm up and back to the middle."""
     _, x, y, v_in, vx, vy = land
-    v_out = math.sqrt(2 * G * height)
-    v_plate = max(20.0, min(PLATE_SPEED_MAX, (v_out - bounce * v_in) / (1 + bounce) + extra))
+    v_out = speed_for(height)
+    v_plate = max(20.0, min(top_speed, (v_out - bounce * v_in) / (1 + bounce) + extra))
     stroke = 2 * v_plate * UP_MS * 1e-3 / math.pi
     t_up = 2 * (bounce * v_in + (1 + bounce) * v_plate) / G
     push = (1 + bounce) * (v_in + v_plate)
     lim = math.radians(TILT_MAX)
-    tilt = [((GRIP * v + STEER * p / t_up) / push - math.radians(o)) / TILT_WORKS
+    tilt = [(STEER_SPEED * v + STEER_POS * p / t_up) / push - math.radians(o)
             for p, v, o in ((y, vy, level[0]), (x, vx, level[1]))]
     n = math.hypot(*tilt)
     k = min(1.0, lim / n) if n > 0 else 1.0
@@ -276,14 +290,14 @@ def run(t, cap, cfg, args, log):
                           f"will rise to {top:.0f} mm")
                     if 0.5 < got < 1.0:
                         bounce += 0.4 * (got - bounce)
-                    want = math.sqrt(2 * G * args.height)
+                    want = speed_for(args.height)
                     if 20.0 < planned[0] < PLATE_SPEED_MAX:             # too low or too high? punch harder or softer
                         extra = max(-60.0, min(90.0, extra + 0.25 * max(-150.0, min(150.0, want - v0)) / (1 + bounce)))
                         cfg["bounce_extra"] = round(extra, 1)
                     push = (1 + bounce) * (planned[1] + planned[0])     # and how did it steer?
                     for k, (v_in, v_now, asked) in enumerate(((planned[3], c[6], planned[4]), (planned[2], c[4], planned[5]))):
                         off = math.degrees((GRIP * v_in - v_now) / push) - TILT_WORKS * asked
-                        level[k] += 0.15 * (max(-1.5, min(1.5, off)) - level[k])
+                        level[k] += LEARN_LEVEL * (max(-3.0, min(3.0, off / TILT_WORKS)) - level[k])
                     cfg["bounce_level"] = [round(v, 3) for v in level]
                     note, planned = f"out {v0:.0f} e {got:.2f} level {level[0]:+.2f} {level[1]:+.2f}", None
                 land = landing(c, 0.0)

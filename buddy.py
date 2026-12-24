@@ -5,7 +5,7 @@ Run:  python3 buddy.py
   Camera window: the annotated picture.    Controls window: click the buttons (or use the keys).
 
   n  balance      0-5 middle, circle, square, triangle, star, figure 8    [ ] size   , . speed   u/j plate height
-  m  bounce       b   start by itself / stop      6-9 height 80, 120, 160, 200 mm (u/j = 10 mm steps)
+  m  bounce       b   start by itself / stop      6-9 height 120, 200, 350, 500 mm (u/j = small steps)
                   a   repeat: start again by itself after a miss or when finished    [ ] stop after N hits
                   or lift the ball 15-20 cm above the middle and drop it
   both            space pause   + - balance strength   < > ball darkness   c save   q quit (plate goes down)
@@ -25,13 +25,17 @@ from bounce_tools import TimedTeensy
 from ui import Link
 
 G = K.G
-HEIGHT_MIN, HEIGHT_MAX = 80.0, 200.0
+HEIGHT_MIN, HEIGHT_MAX = 80.0, 500.0
+PRESETS = {"6": 120.0, "7": 200.0, "8": 350.0, "9": 500.0}
+PLATE_TOP = 32.0                                    # mm above level, highest point of a hit
+PLATE_SPEED_MAX = 480.0                             # mm/s at contact, for the tall bounces
+SIDE_MAX = 88.0                                     # mm from the middle: further out it is not hit any more
 GOALS = [0, 5, 10, 25, 50, 100, 250, 500]           # 0 = never stop
 QUICK_UP, QUICK_DOWN = 60.0, 60.0                   # ms, short strokes while the ball is still low
 QUICK_SPEED = 335.0                                 # mm/s, plate speed for those
 START_WAITS = [58.0, 50.0, 66.0, 42.0, 74.0]        # ms between the two pushes; it keeps the one that works best
 STREAM_SPEED = 100.0                                # deg/s, a bit under how fast the Teensy follows a new tilt
-MOTOR_SPEED = 315.0                                 # deg/s, the Teensy refuses timed moves above 330
+MOTOR_SPEED = 440.0                                 # deg/s, the Teensy refuses timed moves above 460
 FREE_FALL_WAIT = 0.6                                # s without a sighting before a run is over
 
 
@@ -53,10 +57,14 @@ class Buddy:
         self.rest, self.sizes, self.hits, self.best = None, [], 0, int(cfg.get("best_hits", 0))
         self.bounce, self.extra = K.BOUNCINESS, float(cfg.get("bounce_extra", 0.0))
         self.level = list(cfg.get("bounce_level", (0.0, 0.0)))
+        self.hold = None                                       # tilt that held the ball still before the last run
+        self.lifts = np.arange(0.0, 37.0, 0.5)
+        self.lift_deg = [B.plate_to_motors(0, 0, l)[0] for l in self.lifts]
         self.contact = self.planned = self.expect = self.land = None
         self.t_air = self.t_end = self.t_calm = self.t_up = self.t_held = 0.0
         self.start_wait, self.start_try, self.start_top = float(cfg.get("start_wait", START_WAITS[0])), 0, 0.0
-        self.self_started = False
+        self.self_started = self.ran = False
+        self.last_quick, self.last_v = True, 0.0
         self.motors = list(t.last)                             # estimate of the real motor angles
         self.were = deque([self.motors], maxlen=5)             # ...and in the last few frames
         m = B.plate_to_motors(1.0, 0.0, K.BASE_LIFT)
@@ -163,8 +171,17 @@ class Buddy:
             self.fly.clear()
             return
         good = calm and self.rest and math.hypot(e[0], e[1]) < 7 and math.hypot(e[2], e[3]) < 18 and abs(z or 0) < 5
-        good = good and math.dist(self.ctl.calm or self.tilt, self.tilt) < 0.3 and max(map(abs, self.tilt)) < 2.5   # plate steady too
+        good = good and math.dist(self.ctl.calm or self.tilt, self.tilt) < 0.3 and max(map(abs, self.tilt)) < 3.6   # plate steady too
         self.t_calm = (self.t_calm or now) if good else 0.0
+        if self.t_calm and now - self.t_calm > 0.3 and now - self.t_end > 1.0:
+            still = list(self.ctl.calm or self.tilt)          # the tilt that holds it still IS the true level
+            if self.hold and self.ran:
+                moved = math.dist(still, self.hold)
+                self.note += f" level moved {moved:.2f}"
+                if moved > 1.2:
+                    print(f"NOTE: the plate's level moved {moved:.1f} degrees during that run: a motor lost steps, or a crank slipped.")
+            self.hold, self.ran = still, False
+            self.level = [-still[0], -still[1]]
         if self.paused:
             self.msg = "PAUSED"
         elif not e:
@@ -241,7 +258,7 @@ class Buddy:
                 self.start_top = max(self.start_top, top if len(fly.p) >= 6 else 0.0)
             if self.contact and self.planned and len(fly.p) >= 8:
                 self.judge(c, top)
-            land = K.landing(c, 0.0)
+            land = K.landing(c, self.low() - K.BASE_LIFT)
             if land and land[0] > t_img:
                 self.land = land
                 pose = self.plan(c, land, now)
@@ -266,75 +283,96 @@ class Buddy:
         elif started and len(fly.p) == fly.p.maxlen and now > self.busy_until + 0.3 and max(p[3] for p in fly.p) < 8:
             self.end_run(now, "the ball stopped")
         if self.phase == "AIR" and now > self.busy_until:
-            self.t.pose(*pose, K.BASE_LIFT)
+            for part in (1.0, 0.7, 0.4, 0.0):
+                if self.t.pose(part * pose[0], part * pose[1], self.low()):
+                    break
 
     def judge(self, c, top):
-        """How well did the last hit go? Learn bounciness, punch and true level from it."""
+        """How well did the last hit go? Learn bounciness and true level from it."""
         v_plate, v_in, vx, vy, roll, pitch, quick = self.planned
         v0 = c[2] + G * (c[0] - self.contact)
         got = (v0 - v_plate) / (v_in + v_plate)
-        self.rises.append(top)
         if not quick:
             if 0.5 < got < 1.0:
                 self.bounce += 0.4 * (got - self.bounce)
-            if 20.0 < v_plate < K.PLATE_SPEED_MAX:
-                miss = max(-150.0, min(150.0, math.sqrt(2 * G * self.height) - v0))
-                self.extra = max(-60.0, min(90.0, self.extra + 0.25 * miss / (1 + self.bounce)))
-                self.cfg["bounce_extra"] = round(self.extra, 1)
             push = (1 + self.bounce) * (v_in + v_plate)
             for k, (v, v_now, asked) in enumerate(((vy, c[6], roll), (vx, c[4], pitch))):
                 off = math.degrees((K.GRIP * v - v_now) / push) - K.TILT_WORKS * asked
-                self.level[k] += 0.15 * (max(-1.5, min(1.5, off)) - self.level[k])
+                self.level[k] += K.LEARN_LEVEL * (max(-3.0, min(3.0, off / K.TILT_WORKS)) - self.level[k])
             self.cfg["bounce_level"] = [round(v, 3) for v in self.level]
         self.note, self.planned = f"out {v0:.0f} e {got:.2f} top {top:.0f}", None
+
+    def need(self, v_in):
+        """Plate speed at contact that sends the ball to the chosen height."""
+        return (K.speed_for(self.height) - self.bounce * v_in) / (1 + self.bounce) + self.extra
+
+    @staticmethod
+    def up_time(v):
+        """Milliseconds for the stroke: a little longer for the fast ones, to be gentle on the gears."""
+        return K.UP_MS + 15.0 * max(0.0, min(1.0, (v - 250.0) / 200.0))
+
+    def low(self):
+        """Where the plate waits: lower for tall bounces, because they need a longer run-up."""
+        if self.hits < 2:
+            return K.BASE_LIFT
+        v = min(PLATE_SPEED_MAX, max(20.0, self.need(0.94 * K.speed_for(self.height)) + 15.0))
+        return max(2.0, min(K.BASE_LIFT, PLATE_TOP - 2 * v * self.up_time(v) * 1e-3 / math.pi))
 
     def plan(self, c, land, now):
         """Get the plate ready for the next landing, and hit at the right moment. -> tilt to wait with"""
         if self.goal and self.hits >= self.goal:
             return 0.0, 0.0
-        need = (math.sqrt(2 * G * self.height) - self.bounce * land[3]) / (1 + self.bounce)
-        quick = land[3] < 1150.0 or need > K.PLATE_SPEED_MAX           # still low: short, fast strokes
-        up, down = (QUICK_UP, QUICK_DOWN) if quick else (K.UP_MS, K.DOWN_MS)
-        v, _, roll, pitch = K.plan_hit(land, self.height, self.bounce, self.level, self.extra)
-        if quick:
-            v = max(20.0, min(QUICK_SPEED, need))
-        stroke = 2 * v * up * 1e-3 / math.pi
-        at = self.motors                                       # where the motors really are: they lag behind a new tilt
+        need = self.need(land[3])
+        quick = land[3] < 1150.0                               # still low: short, fast strokes
+        _, _, roll, pitch = K.plan_hit(land, self.height, self.bounce, self.level, self.extra, PLATE_SPEED_MAX)
+        v = max(20.0, min(QUICK_SPEED if quick else PLATE_SPEED_MAX, need))
+        up = QUICK_UP if quick else self.up_time(v)
+        at = self.motors                                       # where the motors really are: they lag behind a new pose
+        lift = float(np.interp(sum(at) / 4, self.lift_deg, self.lifts))
         now_r, now_p = (at[2] - at[0]) * self.deg_per_deg, (at[3] - at[1]) * self.deg_per_deg
-        full = stroke                                          # too fast for the motors? turn the plate less, then push less
-        for part, stroke in [(q, full) for q in (1.0, 0.8, 0.6, 0.4, 0.2, 0.0)] + [(0.0, q * full) for q in (0.85, 0.7, 0.5)]:
-            r, p = now_r + part * (roll - now_r), now_p + part * (pitch - now_p)
-            goal = B.plate_to_motors(r, p, K.BASE_LIFT + stroke)
-            if max(motor_speed(m, goal, up) for m in self.were) < MOTOR_SPEED:
+        full = 2 * v * up * 1e-3 / math.pi                     # too fast or too far for the motors? turn less, then push less
+        for part, stroke in [(q, full) for q in (1.0, 0.8, 0.6, 0.4, 0.2, 0.0)] + [(0.0, q * full) for q in (0.85, 0.7, 0.5, 0.3)]:
+            peak = (now_r + part * (roll - now_r), now_p + part * (pitch - now_p), lift + stroke)
+            goal = B.plate_to_motors(*peak)
+            if B.pose_ok(goal) and max(motor_speed(m, goal, up) for m in self.were) < MOTOR_SPEED:
                 break
         v *= stroke / full
-        hit_roll, hit_pitch = r, p
-        hit = K.landing(c, stroke / 2) or land
+        hit = K.landing(c, lift - K.BASE_LIFT + stroke / 2) or land
         go = hit[0] - up / 2000.0 - K.SEND_LATENCY
-        if math.hypot(hit[1], hit[2]) > 75:
+        if math.hypot(hit[1], hit[2]) > SIDE_MAX:
             self.expect = land[0]
             return 0.0, 0.0
-        if now < self.busy_until or now < go - 0.004:
-            self.expect = land[0]
-            return roll, pitch
-        if now > go + 0.030:                                   # too late for this one, let it bounce
+        if now < self.busy_until or now < go - 0.004 or now > go + 0.030:   # not yet, or too late: then let it bounce
             self.expect = land[0]
             return roll, pitch
         time.sleep(max(0.0, go - time.time()))
-        roll, pitch, peak = hit_roll, hit_pitch, (hit_roll, hit_pitch, K.BASE_LIFT + stroke)
         if not self.t.timed(up, *peak):
             self.expect = land[0]
             return 0.0, 0.0
-        down = max(down, down * motor_speed(B.plate_to_motors(*peak), B.plate_to_motors(0, 0, K.BASE_LIFT), down) / MOTOR_SPEED)
-        self.t.timed(down, 0, 0, K.BASE_LIFT)
-        self.busy_until = max(go, now) + (up + down) / 1000.0 + 0.004
-        if self.self_started and self.hits == 0:               # this rhythm works, remember it
-            self.cfg["start_wait"], self.start_try = self.start_wait, 0
+        fly_ms = 2000.0 * (self.bounce * hit[3] + (1 + self.bounce) * v) / G
+        down = QUICK_DOWN if quick else max(K.DOWN_MS, min(160.0, 0.42 * fly_ms))
+        if self.contact and self.planned is None and self.hits:    # true height of the last bounce, from its time in the air
+            air = hit[0] - self.contact
+            rise = G * air * air / 8
+            self.rises.append(rise)
+            miss = max(-150.0, min(150.0, math.sqrt(2 * G * self.height) - G * air / 2))
+            at_limit = self.last_v >= PLATE_SPEED_MAX if miss > 0 else self.last_v <= 20.0    # can't push harder / softer
+            if not self.last_quick and not at_limit and 0.1 < air < 0.9:
+                self.extra = max(-140.0, min(120.0, self.extra + 0.25 * miss / (1 + self.bounce)))
+                self.cfg["bounce_extra"] = round(self.extra, 1)
         self.hits += 1
-        self.contact, self.planned, self.expect = hit[0], (v, hit[3], hit[4], hit[5], roll, pitch, quick), None
+        rest = (0, 0, self.low())
+        down = max(down, down * motor_speed(goal, B.plate_to_motors(*rest), down) / MOTOR_SPEED)
+        self.t.timed(down, *rest)
+        self.busy_until = max(go, now) + (up + down) / 1000.0 + 0.004
+        if self.self_started and self.hits == 1:               # this rhythm works, remember it
+            self.cfg["start_wait"], self.start_try = self.start_wait, 0
+        self.ran, self.last_quick, self.last_v = True, quick, v
+        self.contact, self.planned, self.expect = hit[0], (v, hit[3], hit[4], hit[5], peak[0], peak[1], quick), None
         self.landings.append((hit[1], hit[2]))
         self.fly.clear()
-        self.note = f"hit {self.hits} x {hit[1]:.0f} y {hit[2]:.0f} vin {hit[3]:.0f} vplate {v:.0f} up {up:.0f}"
+        self.note = (f"hit {self.hits} x {hit[1]:.0f} y {hit[2]:.0f} vin {hit[3]:.0f} vplate {v:.0f} up {up:.0f} "
+                     f"tilt {peak[0]:+.2f} {peak[1]:+.2f} level {self.level[0]:+.2f} {self.level[1]:+.2f} goal {self.height:.0f}")
         return roll, pitch
 
     # ---------------- keys and buttons ----------------
@@ -393,9 +431,9 @@ class Buddy:
                     if self.phase == "HAND": self.go_ready(now)
             elif ch == 'a':
                 self.auto = not self.auto
-            elif ch in '6789': self.height = {"6": 80.0, "7": 120.0, "8": 160.0, "9": 200.0}[ch]
-            elif ch == 'u': self.height = min(HEIGHT_MAX, self.height + 10.0)
-            elif ch == 'j': self.height = max(HEIGHT_MIN, self.height - 10.0)
+            elif ch in PRESETS: self.height = PRESETS[ch]
+            elif ch == 'u': self.height = min(HEIGHT_MAX, self.height + (10.0 if self.height < 200 else 20.0))
+            elif ch == 'j': self.height = max(HEIGHT_MIN, self.height - (10.0 if self.height <= 200 else 20.0))
             elif ch in '[]':
                 i = GOALS.index(self.goal) if self.goal in GOALS else 0
                 self.goal = GOALS[max(0, min(len(GOALS) - 1, i + (1 if ch == ']' else -1)))]
@@ -443,7 +481,7 @@ class Buddy:
                 s["ghost"] = (*px(*self.ctl.est[:2]), B.expected_radius(self.lift.x, cfg))
         s["keys"] = ([("n/m", "balance/bounce"), ("0-5", "shape"), ("[ ]", "size"), (", .", "speed"), ("u/j", "height"), ("space", "pause"), ("q", "quit")]
                      if bal else
-                     [("n/m", "balance/bounce"), ("b", "start/stop"), ("6-9", "height"), ("u/j", "±10 mm"), ("a", "repeat"), ("[ ]", "goal"), ("q", "quit")])
+                     [("n/m", "balance/bounce"), ("b", "start/stop"), ("6-9", "height"), ("u/j", "fine"), ("a", "repeat"), ("[ ]", "goal"), ("q", "quit")])
         return s
 
     def run(self):
@@ -488,8 +526,8 @@ def motor_speed(a, b, ms):
 
 
 def bounce_range_ok():
-    top = K.BASE_LIFT + 2 * K.PLATE_SPEED_MAX * K.UP_MS * 1e-3 / math.pi
-    return all(B.pose_ok(B.plate_to_motors(K.TILT_MAX * math.sin(a), K.TILT_MAX * math.cos(a), max(top, K.BASE_LIFT + 14)))
+    top = PLATE_TOP
+    return all(B.pose_ok(B.plate_to_motors(K.TILT_MAX * math.sin(a), K.TILT_MAX * math.cos(a), top))
                for a in np.linspace(0, 6.3, 24))
 
 

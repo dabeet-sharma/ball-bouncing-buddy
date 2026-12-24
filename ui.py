@@ -343,7 +343,7 @@ class Panel:
             self.button(img, 18, 128, 228, 50, "STOP BOUNCING" if go else "START BY ITSELF", "b", go or s["armed"], RED if go else GREEN, 16)
             self.button(img, 254, 128, 118, 50, "REPEAT", "a", s["auto"], GREEN, 14)
             self.title(img, 192, "BOUNCE HEIGHT")
-            for i, (k, mm) in enumerate((("6", 80), ("7", 120), ("8", 160), ("9", 200))):
+            for i, (k, mm) in enumerate((("6", 120), ("7", 200), ("8", 350), ("9", 500))):
                 self.button(img, 18 + 90 * i, 214, 82, 34, f"{mm}", k, abs(s["height"] - mm) < 1, AMBER, 15)
             self.stepper(img, 254, "Fine", f"{s['height']:.0f} mm", "j", "u")
             self.stepper(img, 290, "Stop after", f"{s['goal']} hits" if s["goal"] else "never", "[", "]")

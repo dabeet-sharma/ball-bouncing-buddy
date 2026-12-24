@@ -189,9 +189,10 @@ class Teensy:
         """The plate rests on the towers: tell the Teensy the cranks are 'rest' degrees below horizontal."""
         if self.ser:
             try:
-                self._wait(lambda m: m == "OK home", ask=f"H {rest:.2f}", timeout=1.0)
+                self._wait(lambda m: m == "OK home 6400", ask=f"H {rest:.2f}", timeout=1.0)
             except RuntimeError:
-                sys.exit("The Teensy needs the new firmware (v4). 48 V off, then run: ./upload_firmware.sh")
+                sys.exit("The Teensy needs firmware v5, and all 4 drivers need 6400 microsteps.\n"
+                         "48 V OFF, then: 1. ./upload_firmware.sh   2. on every driver switch SW6 ON (SW5 off, SW6 on, SW7 off, SW8 on).")
         self.above_rest, self.zero_at = 0.0, rest
 
     @staticmethod

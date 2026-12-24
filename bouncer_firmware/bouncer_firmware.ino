@@ -1,4 +1,4 @@
-// Ball Bouncer - Teensy 4.1 firmware v4 (home at rest, taller range)
+// Ball Bouncer - Teensy 4.1 firmware v5 (6400 microsteps, faster hits)
 // Two ways to move, both keep all 4 motors together so the plate never twists:
 //
 //   STREAMING (balancing):  M a1 a2 a3 a4
@@ -33,10 +33,12 @@ const float LIFT_SPREAD   =   0.3f;     // 'equal' means within this many degree
 const float TWIST_MAX     =   2.0f;     // |(M1+M3)-(M2+M4)|, degrees
 const float VMAX_DEG_S    = 120.0f;     // streaming top speed
 const float ACC_DEG_S2    = 1500.0f;    // streaming acceleration
-const float TIMED_VMAX    = 330.0f;     // timed moves: peak speed allowed, degrees/s
+const float TIMED_VMAX    = 460.0f;     // timed moves: peak speed allowed, degrees/s
 const uint32_t TIMEOUT_MS = 500;
 
-const float STEPS_PER_DEG = 25600.0f * 5.0f / 360.0f;   // 355.6 steps per output degree
+// v5: drivers at 6400 microsteps (DM542: SW5 off, SW6 ON, SW7 off, SW8 on). 4x fewer pulses, so fast hits stay far
+// below what the drivers can follow. MUST match the switches: with 25600 set, the arms only move a quarter.
+const float STEPS_PER_DEG = 6400.0f * 5.0f / 360.0f;    // 88.9 steps per output degree
 const uint32_t TICK_US = 4;                             // 250 kHz timer -> up to 125k steps/s
 const float VMAX = VMAX_DEG_S * STEPS_PER_DEG * TICK_US * 1e-6f;
 const float ACC  = ACC_DEG_S2 * STEPS_PER_DEG * TICK_US * 1e-6f * TICK_US * 1e-6f;
@@ -235,7 +237,7 @@ void handleLine(char *s) {
     qLen = 0; timedActive = false; paceLeft = 0;
     for (int i = 0; i < 4; i++) { posSteps[i] = p; tgtSteps[i] = p; vel[i] = 0; frac[i] = 0; }
     interrupts();
-    Serial.println("OK home");
+    Serial.println("OK home 6400");           // the Pi checks this number
   } else if (s[0] == '?') {
     report();
   }
