@@ -60,6 +60,7 @@ RAISE_SPEED = 15.0           # top speed of the raise and lower moves, degrees p
 REST_GUESS = 45.0            # resting position, degrees below horizontal, until range_finder.py measures it
 
 # ---------------- extra height (balancing gains, smoothing and shapes are in control.py) ----------------
+GLARE = 150                  # brighter than this = the lamp; the ball outline is not trusted next to it
 LIFT_SPEED = 15.0            # mm per second
 CAM_TO_BALL = 117.0          # mm, lens to ball centre with the plate at level height
 
@@ -269,35 +270,87 @@ def expected_radius(lift, cfg):
     return CAM_TO_BALL / cfg["mm_per_px"] * 20.0 / math.sqrt(d * d - 400.0)
 
 
-def find_cut_off_ball(mask, radius):
-    """Ball partly outside the picture: fit a circle of the known radius to the edge we can still see."""
+def edge_points(mask, gray):
+    """Outline points of everything dark, without the picture border and without lamp glare."""
     h, w = mask.shape
-    best = None
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    for c in cnts:
-        if cv2.contourArea(c) < 0.08 * math.pi * radius * radius:
-            continue
-        p = c[:, 0, :].astype(float)
-        inside = (p[:, 0] > 3) & (p[:, 0] < w - 4) & (p[:, 1] > 3) & (p[:, 1] < h - 4)
-        arc = p[inside]
-        if inside.all() or len(arc) < 0.7 * radius:
-            continue
-        mid = p.mean(axis=0)
-        out = mid - arc.mean(axis=0)                  # from the visible edge toward the hidden middle
-        cxy = arc.mean(axis=0) + out / (np.linalg.norm(out) + 1e-6) * radius * 0.8
-        for _ in range(12):                           # least squares, radius fixed
-            v = cxy - arc
-            dist = np.linalg.norm(v, axis=1) + 1e-6
-            step, *_ = np.linalg.lstsq(v / dist[:, None], radius - dist, rcond=None)
-            cxy = cxy + step
-            if np.abs(step).max() < 0.05:
-                break
-        miss = np.sqrt(np.mean((np.linalg.norm(arc - cxy, axis=1) - radius) ** 2))
-        if miss > 0.05 * radius or np.linalg.norm(cxy - mid) > radius:
-            continue
-        if best is None or len(arc) > best[3]:
-            best = (float(cxy[0]), float(cxy[1]), float(radius), len(arc))
-    return best
+    cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    cnts = [c[:, 0, :] for c in cnts if len(c) > 25]
+    if not cnts:
+        return np.empty((0, 2))
+    p = np.concatenate(cnts)
+    p = p[(p[:, 0] > 3) & (p[:, 0] < w - 4) & (p[:, 1] > 3) & (p[:, 1] < h - 4)]
+    glare = cv2.dilate((gray[::4, ::4] > GLARE).astype(np.uint8), np.ones((9, 9), np.uint8))
+    return p[glare[p[:, 1] // 4, p[:, 0] // 4] == 0].astype(float)
+
+
+def ring_edges(gray, cx, cy, radius):
+    """Second opinion when the lamp makes the ball glow: strongest brightness step along rays from the centre."""
+    a = np.linspace(0, 2 * math.pi, 120, endpoint=False)
+    r = np.arange(0.6 * radius, 1.4 * radius, 1.0)
+    px = (cx + np.outer(np.cos(a), r)).astype(np.float32)
+    py = (cy + np.outer(np.sin(a), r)).astype(np.float32)
+    h, w = gray.shape
+    v = cv2.remap(gray, px, py, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+    v = cv2.blur(v, (3, 3))
+    d = np.abs(v[:, 4:] - v[:, :-4])
+    d[(v[:, 4:] > GLARE) | (v[:, :-4] > GLARE)] = 0
+    k = d.argmax(axis=1)
+    i = np.arange(len(a))
+    x, y = px[i, k + 2], py[i, k + 2]
+    ok = (d[i, k] > 8) & (x > 3) & (x < w - 4) & (y > 3) & (y < h - 4)
+    return np.stack([x[ok], y[ok]], axis=1).astype(float)
+
+
+def track_ball(gray, mask, cx, cy, radius):
+    """The ball near (cx, cy), or None."""
+    reach = 0.35 * radius
+    b = fit_ball(edge_points(mask, gray), mask, cx, cy, radius, reach)
+    if b is None or b[3] < 0.6:
+        c = fit_ball(ring_edges(gray, cx, cy, radius), mask, cx, cy, radius, reach, enough=25)
+        if c and (b is None or c[3] > b[3]):
+            b = c
+    return b
+
+
+def fit_ball(pts, mask, cx, cy, radius, reach, enough=None):
+    """Find the ball near (cx, cy): fit a circle of the known radius to the outline points that lie on it.
+    Bites taken out by the lamp, a half hidden ball or a dark thing next to it don't move the centre."""
+    c = np.array([cx, cy], float)
+    band = reach
+    for _ in range(14):
+        v = pts - c
+        dist = np.hypot(v[:, 0], v[:, 1]) + 1e-6
+        use = np.abs(dist - radius) < band
+        if use.sum() < (enough or 0.5 * radius):
+            return None
+        n, miss = v[use] / dist[use, None], dist[use] - radius
+        k = max(1.5, 0.35 * band)
+        wt = np.minimum(1.0, k / (np.abs(miss) + 1e-6))        # far-off points count less
+        a = (n * wt[:, None]).T @ n + 1e-3 * np.eye(2)
+        step = np.linalg.solve(a, (n * wt[:, None]).T @ miss)
+        c += step
+        if band <= 0.05 * radius + 1 and np.abs(step).max() < 0.05:
+            break
+        band = max(0.05 * radius, band * 0.7)
+    v = pts - c
+    dist = np.hypot(v[:, 0], v[:, 1])
+    on = v[np.abs(dist - radius) < 0.05 * radius]
+    if len(on) == 0 or math.hypot(c[0] - cx, c[1] - cy) > 1.5 * reach:
+        return None
+    ang = (np.arctan2(on[:, 1], on[:, 0]) + math.pi) / (2 * math.pi) * 36
+    seen = len(np.unique(ang.astype(int) % 36)) / 36.0          # how much of the outline we really see
+    if seen < 0.25:
+        return None
+    if seen > 0.45:                                             # nearly half a perfect circle, right where it should
+        return float(c[0]), float(c[1]), float(radius), seen    # be: that's the ball, even if the lamp shines through it
+    h, w = mask.shape                                           # less outline: the inside must be dark too
+    a = np.linspace(0, 2 * math.pi, 24, endpoint=False)
+    px = np.concatenate([c[0] + f * radius * np.cos(a) for f in (0.3, 0.6, 0.85)]).astype(int)
+    py = np.concatenate([c[1] + f * radius * np.sin(a) for f in (0.3, 0.6, 0.85)]).astype(int)
+    inn = (px >= 0) & (px < w) & (py >= 0) & (py < h)
+    if inn.sum() < 8 or (mask[py[inn], px[inn]] > 0).mean() < 0.6:
+        return None
+    return float(c[0]), float(c[1]), float(radius), seen
 
 
 def put(vis, lines, y0=20, color=(0, 255, 255)):
@@ -543,7 +596,7 @@ def open_log():
         for old in sorted(f for f in os.listdir(d) if f.startswith("run_") and f.endswith(".csv"))[:-19]:
             os.remove(os.path.join(d, old))
         f = open(os.path.join(d, time.strftime("run_%Y%m%d_%H%M%S.csv")), "w")
-        f.write("time,seen_x,seen_y,x,y,vx,vy,roll,pitch,lift,target_x,target_y,shape\n")
+        f.write("time,seen_x,seen_y,x,y,vx,vy,roll,pitch,lift,target_x,target_y,shape,rejected,radius,visible\n")
         return f
     except OSError as e:
         print("No log file:", e)
@@ -606,7 +659,8 @@ def main():
         lift_top = highest_lift()
         lift = C.Glide(teensy.last_pose[2], LIFT_SPEED)     # mm above level, glides to lift.goal
         lift.goal = 0.0 if teensy.suspect else min(cfg["work_lift"], lift_top)
-        ball_r = None                       # how big the ball really looks, learned at full view
+        ball_r = None                       # real / calculated ball size, learned when it is in full view
+        frame_no = 0
         trail = deque(maxlen=1500)          # where the ball has been (mm), drawn on the picture
         tilt = [0.0, 0.0]                   # roll, pitch actually sent
         log = open_log()
@@ -620,15 +674,22 @@ def main():
             now = time.time(); dt = max(1e-3, min(0.05, now - t_prev)); t_prev = now
             h, w = gray.shape
             cfg["thresh"] = cv2.getTrackbarPos("threshold", "bouncer")
-            ball, mask = find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"], cfg["max_r"])
-            r_calc = expected_radius(lift.x, cfg)
-            cut = ball is None or min(ball[0], w - ball[0]) < ball[2] + 4 or min(ball[1], h - ball[1]) < ball[2] + 4
-            if cut:
-                ball = find_cut_off_ball(mask, r_calc * (ball_r or 1.0)) or ball
-            elif 0.6 < ball[2] / r_calc < 1.6:
-                ball_r = ball[2] / r_calc if ball_r is None else ball_r + 0.02 * (ball[2] / r_calc - ball_r)
-
             lift.step(dt)
+            r_calc = expected_radius(lift.x, cfg)
+            r_now = r_calc * (ball_r or 1.0)
+            blob, mask = find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"], cfg["max_r"])
+            whole = (blob and min(blob[0], w - blob[0]) > blob[2] + 4 and min(blob[1], h - blob[1]) > blob[2] + 4
+                     and blob[3] > 0.93 * math.pi * blob[2] ** 2 and 0.6 < blob[2] / r_calc < 1.6)
+            if whole and (ball_r is None or ctl.est is None):
+                ball_r = blob[2] / r_calc               # how big the ball really looks
+            elif whole and abs(blob[2] / r_now - 1) < 0.08:
+                ball_r += 0.02 * (blob[2] / r_calc - ball_r)
+            ball = None
+            if ctl.est:                                 # look where physics says the ball must be
+                gx, gy = plate_mm_to_px(*ctl.est[:2], w, h, cfg, lift.x)
+                ball = track_ball(gray, mask, gx, gy, r_now)
+            if ball is None and whole:                  # new ball, or it was moved: only a whole one counts
+                ball = blob
             seen = ball_to_plate_mm(ball[0], ball[1], w, h, cfg, lift.x) if ball else None
             want = [0.0, 0.0]
             if paused:
@@ -655,7 +716,8 @@ def main():
             if log:
                 est = ctl.est or ("",) * 4
                 log.write(",".join(str(round(v, 4)) if isinstance(v, float) else str(v) for v in
-                                   (now, *(seen or ("", "")), *est, *tilt, lift.x, *path.target()[0], path.name)) + "\n")
+                                   (now, *(seen or ("", "")), *est, *tilt, lift.x, *path.target()[0], path.name,
+                                    int(ctl.rejected), *((ball[2], min(1.0, ball[3])) if ball else ("", "")))) + "\n")
             for m in teensy.messages():
                 if m.startswith("ERR") or m.startswith("HOLD"):
                     print("Teensy:", m)
@@ -664,6 +726,9 @@ def main():
             if now - fps_t >= 1.0:
                 fps = fps_n / (now - fps_t); fps_t, fps_n = now, 0
 
+            frame_no += 1
+            if frame_no % 4:                    # draw and read keys 30 times a second, control 120 times
+                continue
             vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
             cv2.drawMarker(vis, (w // 2, h // 2), (90, 90, 90), cv2.MARKER_CROSS, 30, 1)
             draw_arm_labels(vis, cfg)
@@ -674,7 +739,7 @@ def main():
                     pts = np.array([plate_mm_to_px(px, py, w, h, cfg, lift.x) for px, py in trail], np.int32)
                     cv2.polylines(vis, [pts], False, (255, 200, 0), 2)
                 cv2.drawMarker(vis, plate_mm_to_px(*path.target()[0], w, h, cfg, lift.x), (0, 0, 255), cv2.MARKER_CROSS, 16, 2)
-            if ctl.est and not ball:                 # hidden: draw where physics says it is
+            if ctl.est and (not ball or ctl.rejected):                 # hidden: draw where physics says it is
                 cv2.circle(vis, plate_mm_to_px(*ctl.est[:2], w, h, cfg, lift.x), int(r_calc), (0, 165, 255), 2)
             pos = f"ball x {ctl.est[0]:+.0f} y {ctl.est[1]:+.0f} mm" if ctl.est else "no ball"
             pos += f"   {'HOLDING STILL' if ctl.resting else path.name}"
