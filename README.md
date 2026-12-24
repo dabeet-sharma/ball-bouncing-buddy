@@ -43,6 +43,10 @@ When balancing, a physics model carries on through camera delay and short moment
 
 ## Hardware
 
+<p align="center">
+  <img src="docs/machine.jpg" width="60%" alt="Ball Bouncing Buddy">
+</p>
+
 - Raspberry Pi 5: camera and control
 - Teensy 4.1: step pulses for all four motors, with safety limits of its own
 - 4 × NEMA 17 stepper motors with 5:1 planetary gearboxes, 4 × DM542 drivers, 48 V supply
@@ -52,10 +56,9 @@ When balancing, a physics model carries on through camera delay and short moment
 Pins, wiring, driver switches and geometry are in the [project notes](NOTES.md).
 
 <p align="center">
-  <img src="docs/assembled.jpg" width="24%" alt="The assembled machine">
-  <img src="docs/motors_and_camera.jpg" width="24%" alt="Motor towers around the camera">
-  <img src="docs/electronics_rack.jpg" width="24%" alt="Power supply, drivers and Pi in the rack">
-  <img src="docs/wiring.jpg" width="24%" alt="Wiring">
+  <img src="docs/motors_and_camera.jpg" width="30%" alt="Motor towers around the camera">
+  <img src="docs/electronics_rack.jpg" width="30%" alt="Power supply, drivers and Pi in the rack">
+  <img src="docs/wiring.jpg" width="30%" alt="Wiring">
 </p>
 
 ## Print files
