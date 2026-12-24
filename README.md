@@ -97,6 +97,7 @@ Each step is a tag, so you can look at the project as it was.
 | `v15` | new window with sliders, 80 to 350 mm, plate no longer sinks: 150 of 150 at 250 mm |
 | `v16` | main buttons in one row, up to 300 mm, remembers shape speed and size: 500 in a row |
 | `v17` | steady 300 mm bounces, 120 fps all the time, calibration on one screen, new colours: 500 in a row at 300 mm |
+| `v18` | soft landing: bounces get lower before balancing takes over; physics tells the camera where to look for the ball |
 
 The versions were put into git afterwards from files and snapshots saved while building, with their original dates.
 

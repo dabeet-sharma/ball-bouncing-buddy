@@ -83,8 +83,21 @@ class Eye:
         self.cfg, self.last, self.move, self.misses = cfg, None, np.zeros(3), 0
         self.f20 = B.CAM_TO_BALL / cfg["mm_per_px"] * 20.0          # focal length (px) x ball radius (mm)
 
-    def look(self, gray):
+    def spot(self, x, y, dist, shape):
+        """Where a ball at this place is in the picture: the reverse of look(). -> cx, cy, radius (px)"""
+        seen = max(60.0, dist * HEIGHT_SCALE)
+        px, py = B.plate_mm_to_px(x, y, shape[1], shape[0], self.cfg, seen - B.CAM_TO_BALL)
+        return np.array([px, py, self.f20 / math.sqrt(seen * seen - 400.0)], float)
+
+    @staticmethod
+    def fits(b, near):
+        """Can this be the ball, if physics expects it at 'near'? Generous: only the impossible is refused."""
+        return 0.6 < b[2] / near[2] < 1.65 and math.hypot(b[0] - near[0], b[1] - near[1]) < 60 + 1.5 * near[2]
+
+    def look(self, gray, guess=None):
+        """guess: (x, y, distance) where physics says the ball must be now, if that is known."""
         cfg = self.cfg
+        near = self.spot(*guess, gray.shape) if guess else None
         _, mask = B.find_ball(gray, B.ball_threshold(gray, cfg), cfg["min_r"], cfg["dark"], cfg["max_r"])
         b = None
         if self.last is not None:
@@ -92,10 +105,22 @@ class Eye:
             b = fit_circle(gray, mask, g[0], g[1], g[2], 0.16 * g[2] + 2)
             if b is None and self.move.any():
                 b = fit_circle(gray, mask, *self.last, 0.16 * self.last[2] + 2)
+        if near is not None:
+            if b and not self.fits(b, near):                        # that is something else
+                b = None
+            if b is None:
+                for f in (1.0, 0.82, 1.22):
+                    b = fit_circle(gray, mask, near[0], near[1], f * near[2], 0.2 * near[2] + 3)
+                    if b and self.fits(b, near) and b[3] > 0.55 and mask[int(np.clip(b[1], 0, 479)), int(np.clip(b[0], 0, 639))]:
+                        self.last, self.move, self.misses = np.array(b[:3]), np.zeros(3), 0
+                        break
+                    b = None
         if b is None:
             self.misses += 1
-            if self.last is None or self.misses > 6:
-                b = search(gray, mask)
+            if self.last is None or self.misses > 6:                # everywhere: slow, so not in every picture if there is a guess
+                b = search(gray, mask) if near is None or self.misses % 4 == 3 else None
+                if b and near is not None and not self.fits(b, near):
+                    b = None
                 if b is None:
                     self.last = None
                 self.move = np.zeros(3)
@@ -145,6 +170,13 @@ class Flight:
         if len(p) < n:
             return 0.0
         return -2.0 * float(np.polyfit(p[:, 0] - p[-1, 0], p[:, 3], 2)[0])
+
+
+def where(curve, t):
+    """Where the ball is at time t on this curve. -> x, y, z"""
+    t0, z, vz, x, vx, y, vy = curve[:7]
+    d = t - t0
+    return x + vx * d, y + vy * d, z + vz * d - G * d * d / 2
 
 
 def landing(curve, z):

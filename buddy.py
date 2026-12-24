@@ -46,6 +46,10 @@ QUICK_SPEED = 335.0                                 # mm/s, plate speed for thos
 START_WAITS = [58.0, 50.0, 66.0, 42.0, 74.0]        # ms between the two pushes; it keeps the one that works best
 STREAM_SPEED = 100.0                                # deg/s, a bit under how fast the Teensy follows a new tilt
 MOTOR_SPEED = 440.0                                 # deg/s, the Teensy refuses timed moves above 460
+GUESS_TIME = 0.6                                    # s: that long physics can tell where a ball is that the camera missed
+SOFTER, LOW_HOP = 0.62, 45.0                         # soft landing: every bounce this much lower, until it only hops this high (mm)
+SOFT_TIME, HOP_TIME = 4.0, 0.8                      # s: a soft landing takes at most this long; the last hops after it
+HOP_TILT = 2.5                                      # degrees, most while it still hops: tilt can't hold a ball that is in the air
 FREE_FALL_WAIT = 0.6                                # s without a sighting before a run is over
 
 
@@ -86,6 +90,10 @@ class Buddy:
         self.deg_per_deg = 1.0 / (m[2] - m[0])                 # plate tilt per degree of difference between two arms
         self.landings, self.rises = deque(maxlen=40), deque(maxlen=60)
         self.view, self.again, self.run_top = {}, False, []
+        self.arc = self.leave = None                           # the ball's curve now, and the one after the next contact
+        self.soft = self.then = None                           # why it is landing softly now, and what to do after that
+        self.soft_height = self.soft_until = 0.0
+        self.soft_hits, self.t_hop, self.soft_low = 0, 0.0, False
         self.search = B.NewBall()
         self.glimpse = None                                    # where a new ball was just seen (px), to look there first
         self.warned = self.told_sunk = 0.0
@@ -133,7 +141,7 @@ class Buddy:
     def control(self, dt, seen, trust, cap_deg):
         """Physics + camera -> tilt, limited in size and speed."""
         want = [0.0, 0.0]
-        if self.paused:
+        if self.paused and self.mode == "BALANCE":             # (when bouncing, pause only means no hits: the ball stays in the middle)
             self.ctl.reset(); self.path.reset()
         elif self.ctl.advance(dt, seen, trust):
             self.path.step(dt)
@@ -190,9 +198,31 @@ class Buddy:
     # ---------------- bouncing ----------------
     def go_ready(self, now, note="ready"):
         self.phase, self.note, self.t_end, self.t_calm = "READY", note, now, 0.0
-        self.contact = self.planned = self.expect = self.land = None
+        self.contact = self.planned = self.expect = self.land = self.arc = self.leave = None
         self.fly.clear(); self.ctl.reset()
         self.tilt = [0.0, 0.0]
+
+    def land_softly(self, now, why, then=None):
+        """Stop bouncing without dropping the ball: keep steering it, but let every bounce be lower than the one before.
+        then: what comes after that, 'balance', 'pause' or 'quit'."""
+        self.then, self.armed = then or self.then, False
+        if self.phase != "AIR" or not self.hits:
+            self.go_ready(now, f"end {why}")
+        elif not self.soft:
+            self.soft, self.soft_height, self.soft_until, self.soft_hits = why, SOFTER * self.aimed, now + SOFT_TIME, 0
+            self.soft_low = False
+
+    def after_landing(self, now):
+        """The ball only hops a little now: do what was asked for."""
+        then, self.then = self.then, None
+        if then == "balance": self.set_mode("BALANCE", now)
+        elif then == "pause": self.paused = True
+        elif then == "quit": self.running = False
+
+    @property
+    def target(self):
+        """The height the next hit is for."""
+        return self.soft_height if self.soft else self.height
 
     def end_run(self, now, why):
         if self.hits:
@@ -204,15 +234,35 @@ class Buddy:
             self.report = dict(hits=self.hits, record=record, why=why, at=now, goal=self.aimed,
                                top=float(np.median([r[1] for r in tops])) if len(tops) > 2 else None)
         self.go_ready(now, f"end {why} hits {self.hits}")
-        self.armed = self.auto
+        self.soft = None
+        self.armed = self.auto and not self.then
+
+    def guess(self, t):
+        """Where the ball must be in a picture taken at time t, from its curve and the last hit. -> x, y, distance, or None.
+        Without it a ball that was missed around the hit stayed lost for up to 0.35 s (24 Dec 17:46)."""
+        if self.phase != "AIR" or not self.rest or not self.hits or not self.arc:
+            return None
+        arc = self.arc
+        if self.leave and t > self.leave[0]:                   # it has left the plate since
+            arc = self.leave
+        if t - arc[0] > GUESS_TIME:                            # too long ago to be sure
+            return None
+        x, y, z = K.where(arc, t)
+        if z < -25:                                            # it bounced without a hit
+            return None
+        return x + K.LEAN_X * z, y + K.LEAN_Y * z, z + self.rest
 
     def bounce_step(self, gray, now, dt):
-        ball = self.eye.look(gray)
+        ball = self.eye.look(gray, self.guess(now - K.CAM_LATENCY))
         z = None
         if ball and self.rest:
             z = ball[2] - self.rest
             ball = (ball[0] - K.LEAN_X * z, ball[1] - K.LEAN_Y * z, ball[2], ball[3])
         self.land = None
+        if self.then and self.phase != "AIR" and now - self.t_end > HOP_TIME:
+            self.after_landing(now)
+            if self.mode != "BOUNCE" or not self.running:
+                return
         if self.phase == "READY":
             self.ready(ball, z, now, dt)
         elif self.phase == "HAND":
@@ -225,7 +275,9 @@ class Buddy:
         """The ball lies on the plate (or still bounces a little): keep it in the middle."""
         low = ball and ball[2] < B.CAM_TO_BALL + self.lift.x + (160 if now - self.t_end < 2.5 else 25)
         level = list(self.ctl.push)
-        self.control(dt, ball[:2] if low else None, 1.0, K.TILT_TOTAL)
+        if z is not None and z > 12:
+            self.t_hop = now
+        self.control(dt, ball[:2] if low else None, 1.0, HOP_TILT + math.hypot(*self.level) if now - self.t_hop < 0.12 else K.TILT_TOTAL)
         if z is not None and z > 6:                           # still hopping: don't learn 'level' from that
             self.ctl.push = level
         if now > self.busy_until:
@@ -325,15 +377,22 @@ class Buddy:
             self.t.pose(0, 0, K.BASE_LIFT)
 
     def air(self, ball, z, now):
-        self.msg = ""
+        self.msg = "Landing softly…" if self.soft else ""
         t_img, fly, pose = now - K.CAM_LATENCY, self.fly, (0.0, 0.0)
         if self.expect and t_img > self.expect + 0.012:       # it landed without a hit: a new flight
+            if self.arc:                                       # a still plate: it leaves slower than it came
+                x, y, z0 = K.where(self.arc, self.expect)
+                v = self.bounce * abs(self.arc[2] - G * (self.expect - self.arc[0]))
+                self.leave = (self.expect, z0, v, x, 0.0, y, 0.0)
             self.contact, self.planned, self.expect = self.expect, None, None
             fly.clear()
         if ball and (self.contact is None or t_img > self.contact + 0.015):
             fly.add(t_img, ball[0], ball[1], z)
         c = fly.curve()
         if c and c[7] < (ROUGH if self.hits else CLEAN):
+            self.arc = c
+            if self.leave and c[0] > self.leave[0]:
+                self.leave = None
             top = c[1] + c[2] ** 2 / (2 * G) if c[2] > 0 else 0.0
             if self.self_started and self.hits == 0:
                 self.start_top = max(self.start_top, top if len(fly.p) >= 6 else 0.0)
@@ -359,9 +418,9 @@ class Buddy:
                 self.phase, self.t_up, self.note = "HAND", 0.0, "not a drop"
                 fly.clear()
         elif now - newest > FREE_FALL_WAIT:
-            self.end_run(now, "lost the ball")
-        elif started and self.goal and self.hits >= self.goal and now > self.busy_until and not self.planned:
-            self.end_run(now, "goal reached")
+            self.end_run(now, "lost the ball" if not self.soft_hits else self.soft)
+        elif self.soft and now > self.busy_until and (self.soft_low or now > self.soft_until):
+            self.end_run(now, self.soft)
         elif started and len(fly.p) == fly.p.maxlen and now > self.busy_until + 0.3 and max(p[3] for p in fly.p) < 8:
             self.end_run(now, "the ball stopped")
         if self.phase == "AIR" and now > self.busy_until:
@@ -374,7 +433,7 @@ class Buddy:
         v_plate, v_in, vx, vy, roll, pitch, quick = self.planned
         v0 = c[2] + G * (c[0] - self.contact)
         got = (v0 - v_plate) / (v_in + v_plate)
-        if not quick:
+        if not quick and 0.4 < got < 1.1:                      # else the camera missed something: learn nothing from it
             push = (1 + self.bounce) * (v_in + v_plate)
             for k, (v, v_now, asked) in enumerate(((vy, c[6], roll), (vx, c[4], pitch))):
                 off = math.degrees((K.GRIP * v - v_now) / push) - K.TILT_WORKS * asked
@@ -384,12 +443,12 @@ class Buddy:
 
     def need(self, v_in):
         """Plate speed at contact that sends the ball to the chosen height."""
-        return (K.speed_for(self.height) - self.bounce * v_in) / (1 + self.bounce) + self.extra
+        return (K.speed_for(self.target) - self.bounce * v_in) / (1 + self.bounce) + self.extra
 
     @property
     def extra(self):
         """Extra plate speed (mm/s) this height needs, learned from earlier bounces near it."""
-        return float(np.interp(self.height, LEARN_AT, self.extras))
+        return float(np.interp(self.target, LEARN_AT, self.extras))
 
     def learn_extra(self, height, more):
         """The bounce that aimed for 'height' needed this much more. Heights close by learn along with it."""
@@ -412,18 +471,16 @@ class Buddy:
         """Where the plate waits: lower for tall bounces, because they need a longer run-up."""
         if self.hits < 2:
             return K.BASE_LIFT
-        v = min(PLATE_SPEED_MAX, max(20.0, self.need(0.94 * K.speed_for(self.height)) + 15.0))
+        v = min(PLATE_SPEED_MAX, max(20.0, self.need(0.94 * K.speed_for(self.target)) + 15.0))
         return max(2.0, min(K.BASE_LIFT, PLATE_TOP - 2 * v * self.up_time(v) * 1e-3 / math.pi))
 
     def plan(self, c, land, now):
         """Get the plate ready for the next landing, and hit at the right moment. -> tilt to wait with"""
-        if self.goal and self.hits >= self.goal:
-            return 0.0, 0.0
         land = self.with_speed(land)
         need = self.need(land[3])
         quick = land[3] < 1150.0                               # still low: short, fast strokes
         there = (land[0], land[1] + self.aim[0], land[2] + self.aim[1], *land[3:])
-        _, _, roll, pitch = K.plan_hit(there, self.height, self.bounce, self.level, self.extra, PLATE_SPEED_MAX)
+        _, _, roll, pitch = K.plan_hit(there, self.target, self.bounce, self.level, self.extra, PLATE_SPEED_MAX)
         v = max(20.0, min(QUICK_SPEED if quick else PLATE_SPEED_MAX, need))
         up = QUICK_UP if quick else self.up_time(v)
         at = self.motors                                       # where the motors really are: they lag behind a new pose
@@ -450,24 +507,25 @@ class Buddy:
             return 0.0, 0.0
         fly_ms = 2000.0 * (self.bounce * hit[3] + (1 + self.bounce) * v) / G
         down = QUICK_DOWN if quick else max(K.DOWN_MS, min(160.0, 0.42 * fly_ms))
-        if self.contact and self.planned is None and self.hits:    # true height of the last bounce, from its time in the air
+        if self.contact and self.planned is None and self.hits and not self.soft_hits:    # true height of the last bounce, from its time in the air
             air = hit[0] - self.contact
             rise = G * air * air / 8
             self.rises.append(rise)
             self.run_top.append((self.aimed, rise))
             miss = max(-150.0, min(150.0, math.sqrt(2 * G * self.aimed) - G * air / 2))   # the height it was hit for, not today's wish
             at_limit = self.last_v >= PLATE_SPEED_MAX if miss > 0 else self.last_v <= 20.0    # can't push harder / softer
-            if not self.last_quick and 0.1 < air < 0.9:
+            got = (K.speed_out(air) - self.last_v) / (self.last_in + self.last_v)
+            if not self.last_quick and 0.1 < air < 0.9 and 0.45 < got < 1.1:      # else a contact was missed
                 if not at_limit:
                     rate = max(LEARN_PUSH, min(LEARN_PUSH_FIRST, 0.5 / max(1, self.since)))
                     self.learn_extra(self.aimed, rate * miss / (1 + self.bounce))
-                got = (K.speed_out(air) - self.last_v) / (self.last_in + self.last_v)
                 if 0.5 < got < 1.0:
                     self.bounce += LEARN_BOUNCE * (got - self.bounce)
         if self.hits == 0:
             self.run_top = []
-        self.since = 0 if self.hits == 0 or abs(self.height - self.aimed) > 15 else self.since + 1
-        self.hits, self.aimed = self.hits + 1, self.height
+        if not self.soft:
+            self.since = 0 if self.hits == 0 or abs(self.height - self.aimed) > 15 else self.since + 1
+            self.hits, self.aimed, self.soft_hits = self.hits + 1, self.height, 0
         rest = (0, 0, self.low())
         down = max(down, down * motor_speed(goal, B.plate_to_motors(*rest), down) / MOTOR_SPEED)
         self.t.timed(down, *rest)
@@ -477,12 +535,18 @@ class Buddy:
         self.ran, self.last_quick, self.last_v, self.last_in = True, quick, v, hit[3]
         self.contact, self.planned, self.expect = hit[0], (v, hit[3], hit[4], hit[5], peak[0], peak[1], quick), None
         self.landings.append((hit[1], hit[2]))
-        if not quick and self.hits > 4:
+        self.leave = (hit[0], lift - K.BASE_LIFT + stroke / 2, fly_ms * G / 2000.0, hit[1], -1000.0 * hit[1] / fly_ms, hit[2], -1000.0 * hit[2] / fly_ms)
+        if not quick and self.hits > 4 and not self.soft:
             self.aim = [max(-AIM_MAX, min(AIM_MAX, a + LEARN_AIM * max(-30.0, min(30.0, p)))) for a, p in zip(self.aim, hit[1:3])]
             self.cfg["bounce_aim"] = [round(a, 2) for a in self.aim]
         self.fly.clear()
-        self.note = (f"hit {self.hits} x {hit[1]:.0f} y {hit[2]:.0f} vin {hit[3]:.0f} vplate {v:.0f} up {up:.0f} "
-                     f"tilt {peak[0]:+.2f} {peak[1]:+.2f} level {self.level[0]:+.2f} {self.level[1]:+.2f} goal {self.height:.0f}")
+        self.note = (f"{'soft' if self.soft else 'hit'} {self.hits} x {hit[1]:.0f} y {hit[2]:.0f} vin {hit[3]:.0f} vplate {v:.0f} up {up:.0f} "
+                     f"tilt {peak[0]:+.2f} {peak[1]:+.2f} level {self.level[0]:+.2f} {self.level[1]:+.2f} goal {self.target:.0f}")
+        if self.soft:                                          # the next one lower still
+            self.soft_height, self.soft_hits = max(20.0, SOFTER * self.soft_height), self.soft_hits + 1
+            self.soft_low = G * (fly_ms / 1000.0) ** 2 / 8 < LOW_HOP      # how high it really hops after this one
+        elif self.goal and self.hits >= self.goal:
+            self.land_softly(now, "goal reached")
         return roll, pitch
 
     # ---------------- keys and buttons ----------------
@@ -493,8 +557,13 @@ class Buddy:
             self.sorry = now
             print("Bouncing needs a finished calibration with enough range. Press k to calibrate.")
             return
-        if self.phase == "AIR" and self.hits:
-            self.end_run(now, "stopped")
+        if self.phase == "AIR" and self.hits:                  # first bring the ball down
+            self.land_softly(now, "stopped", "balance")
+            return
+        if self.mode == "BOUNCE" and self.hits and now - self.t_end < HOP_TIME:     # it still hops
+            self.then = "balance"
+            return
+        self.then = None
         self.mode, self.armed, self.auto = mode, False, False
         self.path.choose(None); self.path.reset(); self.ctl.reset(); self.fly.clear()
         self.eye.last, self.sizes, self.rest, self.ball_r, self.glimpse = None, [], None, None, None
@@ -536,13 +605,19 @@ class Buddy:
         up = 1 if k == UP or ch == 'u' else -1 if k == DOWN or ch == 'j' else 0
         more = 1 if ch in '+=]' else -1 if ch in '-_[' else 0
         fast = 1 if k == RIGHT or ch == '.' else -1 if k == LEFT or ch == ',' else 0
-        if ch == 'q': self.running = False
+        if ch == 'q':
+            if self.phase == "AIR" and self.hits: self.land_softly(now, "stopped", "quit")
+            else: self.running = False
         elif ch == 'n': self.set_mode("BALANCE", now)
         elif ch == 'm': self.set_mode("BOUNCE", now)
         elif ch == 'k':
             if self.phase != "AIR":
                 self.again, self.running = True, False
         elif ch == ' ':
+            if self.phase == "AIR" and self.hits:
+                self.auto = False
+                self.land_softly(now, "paused", "pause")
+                return
             self.paused = not self.paused
             if self.paused and self.phase in ("AIR", "HAND"): self.end_run(now, "paused")
             if self.paused: self.armed = self.auto = False
@@ -561,7 +636,7 @@ class Buddy:
         elif ch == 'b':
             if self.phase == "AIR" or self.armed:
                 self.auto = False
-                if self.phase == "AIR": self.end_run(now, "stopped")
+                if self.phase == "AIR": self.land_softly(now, "stopped")
                 self.armed = False
             else:
                 self.paused, self.armed, self.start_try = False, True, 0
@@ -628,7 +703,6 @@ class Buddy:
             if gray is None:
                 print("camera read failed"); return
             now = time.time(); dt = max(1e-3, min(0.05, now - prev)); prev = now
-            self.note = ""
             self.lift.step(dt)
             room = 1e9 if now < self.busy_until else STREAM_SPEED * dt
             self.motors = [m + max(-room, min(room, goal - m)) for m, goal in zip(self.motors, self.t.last)]
@@ -641,6 +715,7 @@ class Buddy:
             if now - t0 >= 1.0:
                 self.fps, n, t0 = n / (now - t0), 0, now
             self.write_log(now)
+            self.note = ""                                     # (a key below may write the first note of the next line)
             while (k := self.link.key()) != 255:
                 self.key(k, now)
             self.link.send(gray, self.state(now)) if now - self.link.last > 1 / 30 else None

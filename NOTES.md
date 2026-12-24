@@ -130,6 +130,16 @@ Stand at the FRONT (cable side) looking down:
   (`room`, `full`, VIEW_MARGIN) and grow back when the plate goes up.
 - Real run 24 Dec 15:26 (v17): 500 of 500, 495 of them at 300 mm: median 302, spread 25 mm, 199 to 378 mm. Before that 255 hits (stopped by hand), and 16.
   At the end the ball almost fell off (85 mm from the middle): balancing took over while it was still 330 mm high.
+- v18, soft landing (`land_softly`): goal reached, Stop, Pause, Balance or Quit during a run keeps hitting and steering, every bounce 0.62 of the last
+  (`SOFTER`), until the ball hops less than 45 mm (`LOW_HOP`, 4 s at most). Only then `then` = balance / pause / quit happens, 0.8 s later. Those hits are
+  "soft" in the log and don't count. While it still hops the tilt is limited (`HOP_TILT`). Pause in bounce mode keeps balancing the ball.
+- Real run 24 Dec 17:40 (soft landing on the real machine): hop at the handover 7 to 31 mm, at most 24 mm from the middle after it (was 330 and 85 mm).
+  100 of 100 at 200 mm, 188 at 250 to 300 mm (stopped by hand). Two runs went wrong (69 and 100 hits, 353 to 404 s): the camera missed the ball around a hit
+  and the search of the whole picture (25 to 40 ms each) failed for up to 0.35 s, or took something else for the ball (618 mm high). Why it was missed is not known.
+- Fix: `Buddy.guess` says from the curve and the last hit where the ball must be; `Eye.look` looks there first and refuses what can't be the ball (`fits`).
+  Nothing is learned from a bounce with an impossible bounciness. Simulated only (`blind=.35 hfail=.9`, 3 runs): old lost the ball 3 times, new never.
+- Real run 24 Dec 18:09 (v18 with `guess`): 114 hits (stopped by hand), 109 at 300 mm: median 302, spread 16 mm (261 to 337), the steadiest so far. Longest time
+  without the ball 94 ms (was 350), no impossible heights, no gap over 20 ms. Handover at 38 mm, then at most 15 mm from the middle. Level moved 1.5 degrees.
 - Simulator: use `nolearn=1` for shapes (the real machine's corrections don't fit it).
 - Circles (24 Dec logs, size 55): at speed 1.9 the ball's speed varies about 9%, at speed 1.0 20 to 36%, in v12 as well as now. Slow circles wobble once per
   turn of the ball (126 mm): probably a ball that is heavier on one side. The app used to go back to speed 1.0 at every start; now it remembers
