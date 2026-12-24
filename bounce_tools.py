@@ -104,7 +104,7 @@ def tool_height(args):
     cfg = B.load_cfg()
     if not cfg["front_edge"]:
         sys.exit("Run balance.py once first (it does the camera setup).")
-    cap = B.open_camera(args.cam, args.w, args.h)
+    cap = B.open_camera(args.cam, args.w, args.h, cfg["exposure"])
     cv2.namedWindow("bouncer")
     cv2.createTrackbar("threshold", "bouncer", int(cfg["thresh"]), 255, lambda v: None)
     ball3d, pred = Ball3D(cfg), LandingPredictor()
@@ -115,7 +115,7 @@ def tool_height(args):
             break
         now = time.time(); h, w = gray.shape
         cfg["thresh"] = cv2.getTrackbarPos("threshold", "bouncer")
-        ball, mask = B.find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"])
+        ball, mask = B.find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"], cfg["max_r"])
         vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         B.draw_arm_labels(vis, cfg)
         lines = ["HEIGHT TEST (motors not used)",
@@ -181,7 +181,7 @@ def main():
     ap.add_argument("--cam", type=int, default=0)
     ap.add_argument("--port", default="/dev/ttyACM0")
     ap.add_argument("--w", type=int, default=640)
-    ap.add_argument("--h", type=int, default=400)
+    ap.add_argument("--h", type=int, default=480)
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--lift", type=float, default=4.0, help="tap height, mm")
     ap.add_argument("--up", type=float, default=80.0, help="rise time, ms")

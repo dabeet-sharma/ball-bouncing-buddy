@@ -54,8 +54,10 @@ I_MAX = 2.0                  # integral limit, degrees
 DEFAULT_CFG = {
     "front_edge": None,      # which image edge faces the front: "top", "bottom", "left", "right"
     "right_edge": None,      # which image edge faces your right (M4)
-    "mm_per_px": 0.256,      # stock lens at ball height, 640 px wide (adjust if the ball speed looks wrong)
-    "thresh": 120, "dark": True, "min_r": 6,
+    "mm_per_px": 0.213,      # calculated for the stock lens at ball height, 640x480 mode (check with a ruler)
+    "thresh": 70, "dark": True,
+    "min_r": 6, "max_r": 130,   # ball radius limits, px (a resting ball should be about 94)
+    "exposure": 80,          # fixed exposure, 0.1 ms units (80 = 8 ms), so the threshold stays valid
     "trim_roll": 0.0, "trim_pitch": 0.0, "gain": 1.0,
     "r_rest_px": None,       # ball radius in pixels when resting on the plate (set by bounce_tools.py height)
 }
@@ -104,6 +106,7 @@ def plate_to_motors(roll, pitch, lift=0.0):
 class Teensy:
     def __init__(self, port, dry):
         self.ser = None
+        self.rx = b""                          # unfinished line from the Teensy
         self.last = [0.0] * 4
         self.last_pose = (0.0, 0.0, 0.0)
         if dry:
@@ -132,19 +135,26 @@ class Teensy:
     def messages(self):
         if not self.ser or not self.ser.in_waiting:
             return []
-        return self.ser.read(self.ser.in_waiting).decode(errors="ignore").split()
+        *lines, self.rx = (self.rx + self.ser.read(self.ser.in_waiting)).split(b"\n")
+        return [s for s in (ln.decode(errors="ignore").strip() for ln in lines) if s]
 
 
 # ---------------- camera ----------------
-def open_camera(idx, w, h):
+def open_camera(idx, w, h, exposure=None):
     cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
     cap.set(cv2.CAP_PROP_FPS, 120)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)         # 1 drops frames: 68 fps instead of 120
     if not cap.isOpened():
         sys.exit(f"Camera {idx} did not open. Try: python3 camera_test.py list")
+    if exposure:
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)  # 1 = manual, 3 = automatic
+        cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
+    got = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+    if got != (w, h):
+        print(f"WARNING: asked the camera for {w}x{h} but got {got[0]}x{got[1]}; mm_per_px may be wrong.")
     return cap
 
 
@@ -155,7 +165,7 @@ def grab_gray(cap):
     return frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
-def find_ball(gray, thresh, min_r, dark):
+def find_ball(gray, thresh, min_r, dark, max_r):
     blur = cv2.GaussianBlur(gray, (7, 7), 0)
     _, mask = cv2.threshold(blur, thresh, 255, cv2.THRESH_BINARY_INV if dark else cv2.THRESH_BINARY)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -163,7 +173,7 @@ def find_ball(gray, thresh, min_r, dark):
     best = None
     for c in cnts:
         (x, y), rad = cv2.minEnclosingCircle(c)
-        if rad < min_r:
+        if rad < min_r or rad > max_r:      # too big = ceiling or shadow, not the ball
             continue
         area = cv2.contourArea(c)
         if area / (math.pi * rad * rad + 1e-6) < 0.55:     # must be roughly round
@@ -280,7 +290,7 @@ def main():
     ap.add_argument("--cam", type=int, default=0)
     ap.add_argument("--port", default="/dev/ttyACM0")
     ap.add_argument("--w", type=int, default=640)
-    ap.add_argument("--h", type=int, default=400)
+    ap.add_argument("--h", type=int, default=480)
     ap.add_argument("--setup", action="store_true", help="redo the camera setup")
     ap.add_argument("--nowiggle", action="store_true")
     ap.add_argument("--dry", action="store_true", help="no Teensy")
@@ -296,7 +306,7 @@ def main():
     teensy = Teensy(args.port, args.dry)
     teensy.cmd("Z")                                   # this position = 0 for every motor
     time.sleep(0.2)
-    cap = open_camera(args.cam, args.w, args.h)
+    cap = open_camera(args.cam, args.w, args.h, cfg["exposure"])
     cv2.namedWindow("bouncer")
 
     try:
@@ -332,7 +342,7 @@ def main():
             now = time.time(); dt = max(1e-3, min(0.05, now - t_prev)); t_prev = now
             h, w = gray.shape
             cfg["thresh"] = cv2.getTrackbarPos("threshold", "bouncer")
-            ball, mask = find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"])
+            ball, mask = find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"], cfg["max_r"])
 
             want = [0.0, 0.0]
             if ball and not paused:
