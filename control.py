@@ -8,13 +8,14 @@ which tilts it sent, so it always has its own idea of where the ball should be. 
 corrects that idea. If the camera loses the ball for a moment, the physics carries on. The same
 physics looks DELAY seconds ahead, because that is how late the plate reacts.
 """
+import cmath
 import math
 from collections import deque
 
 KP = 0.100                   # degrees of tilt per mm of ball offset
 KD = 0.050                   # degrees per (mm/s) of ball speed
 ROLL_ACC = 85.0              # mm/s^2 the ball gains per degree of tilt (measured from the 24 Dec log; theory 3/5 g = 103)
-DELAY = 0.050                # s from 'the ball moved' to 'the plate reacted' (camera + USB + motors)
+DELAY = 0.060                # s from 'the ball moved' to 'the plate reacted' (camera + USB + motors)
 OBSERVER = 9.0               # how fast the camera corrects the physics (rad/s): lower = smoother
 LEVEL_MAX = 2.5              # most the learned 'true level' may differ from zero, degrees
 COAST = 0.6                  # s to keep going on physics alone when the camera loses the ball
@@ -31,6 +32,10 @@ WAKE_POS, WAKE_SPEED = 6.0, 15.0                     # mm, mm/s: start balancing
 # ---------------- shapes ----------------
 SIZE_MIN, SIZE_MAX, SIZE_START = 10.0, 55.0, 28.0    # mm from the middle to the corners
 SPEED_MIN, SPEED_MAX = 0.3, 2.0
+LEARN = 0.35                 # how much of the error that repeats every lap is corrected per lap (0 = off)
+LEARN_WAVES = 8              # detail of the correction: this many waves per lap, both ways round
+LEARN_HZ = 1.2               # corrections faster than this are learned more and more carefully
+LEARN_MAX = 18.0             # mm, most a correction may move the target
 RAMP = 1.5                                           # seconds to grow / shrink a shape
 
 
@@ -85,6 +90,7 @@ class ShapePath:
     def __init__(self):
         self.key = self.next_key = None
         self.size, self.speed = SIZE_START, 1.0
+        self.learned = {}               # "shape@speed" -> {wave: correction}, as a fraction of the size
         self.reset()
 
     def reset(self):
@@ -115,15 +121,45 @@ class ShapePath:
         self.rate += max(-dt * 0.3, min(dt * 0.3, want - self.rate))
         self.u = (self.u + self.rate * dt) % 1.0
 
-    def target(self, ahead=0.0):
-        """Position, speed and acceleration of the point, 'ahead' seconds from now."""
+    def _memory(self):
+        return self.learned.setdefault(f"{self.key}@{self.speed:.1f}", {})
+
+    def learn(self, x, y, dt):
+        """The ball is at (x, y). Whatever error comes back every lap is added to a correction of the target,
+        so next lap the machine aims a little past it. Errors that don't repeat average out."""
+        if (self.key is None or self.key != self.next_key or abs(self.r - self.size) > 0.5
+                or abs(self.rate * SHAPES[self.key][2] - self.speed) > 0.02):
+            return                          # only at full size and full speed
+        (tx, ty), _, _ = self.target(plain=True)
+        miss = complex(tx - x, ty - y) / self.r
+        if abs(miss) * self.r > 25.0:       # pushed by hand or lost: nothing to learn from that
+            return
+        mem = self._memory()
+        for k in range(-LEARN_WAVES, LEARN_WAVES + 1):
+            hz = abs(k) * self.rate
+            step = LEARN * self.rate * dt / (1.0 + (hz / LEARN_HZ) ** 4)
+            mem[k] = mem.get(k, 0j) + step * miss * cmath.exp(-2j * math.pi * k * self.u)
+        total = sum(abs(c) for c in mem.values()) * self.r
+        if total > LEARN_MAX:
+            for k in mem:
+                mem[k] *= LEARN_MAX / total
+
+    def target(self, ahead=0.0, plain=False):
+        """Position, speed and acceleration of the point, 'ahead' seconds from now.
+        plain=True: the true shape, without the learned correction."""
         if self.key is None:
             return (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)
         f, u, h, k = SHAPES[self.key][1], self.u + self.rate * ahead, 0.002, self.r * self.rate
         a, b, c = f(u - h), f(u), f(u + h)
-        return (tuple(self.r * b[i] for i in (0, 1)),
-                tuple(k * (c[i] - a[i]) / (2 * h) for i in (0, 1)),
-                tuple(k * self.rate * (c[i] - 2 * b[i] + a[i]) / (h * h) for i in (0, 1)))
+        pos = self.r * complex(*b)
+        vel = k * (complex(*c) - complex(*a)) / (2 * h)
+        acc = k * self.rate * (complex(*c) - 2 * complex(*b) + complex(*a)) / (h * h)
+        if not plain and LEARN > 0:
+            for n, m in self._memory().items():
+                turn = 2j * math.pi * n * self.rate
+                w = self.r * m * cmath.exp(2j * math.pi * n * u)
+                pos, vel, acc = pos + w, vel + turn * w, acc + turn * turn * w
+        return (pos.real, pos.imag), (vel.real, vel.imag), (acc.real, acc.imag)
 
 
 class Controller:
@@ -162,8 +198,9 @@ class Controller:
         ax, ay = self.push[0] - ROLL_ACC * pitch, self.push[1] - ROLL_ACC * roll
         return x + vx * dt + ax * dt * dt / 2, y + vy * dt + ay * dt * dt / 2, vx + ax * dt, vy + ay * dt
 
-    def advance(self, dt, seen=None):
-        """One frame: physics first, then correct it with what the camera saw (x, y), or None."""
+    def advance(self, dt, seen=None, trust=1.0):
+        """One frame: physics first, then correct it with what the camera saw (x, y), or None.
+        trust: 0..1, lower when only part of the outline was visible."""
         self.rejected = False
         if self.est is None:
             if seen and self._steady(seen, dt)[2] >= FIRST_LOOK:
@@ -183,7 +220,7 @@ class Controller:
             self.other = None
         if seen:
             self.blind = 0.0
-            w = OBSERVER
+            w = OBSERVER * (0.5 + 0.5 * trust)
             for i in (0, 1):
                 e = seen[i] - s[i]
                 s[i] += min(1.0, 3 * w * dt) * e

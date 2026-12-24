@@ -31,6 +31,7 @@ Keys (camera window):
 Shapes (the ball follows a moving point):
   1 circle   2 square   3 triangle   4 star   5 figure 8       0  stop, back to the middle
   [ / ]    smaller / bigger shape          , / .    slower / faster
+  (each lap it learns from its own repeating errors; saved in learned_shapes.json, f = forget)
   u / j    plate higher / lower by 1 mm (works any time, up to the measured range)
 """
 import argparse, json, math, os, sys, time
@@ -292,33 +293,41 @@ def edge_points(mask, gray):
     return p[glare[p[:, 1] // 4, p[:, 0] // 4] == 0].astype(float)
 
 
-def ring_edges(gray, cx, cy, radius):
-    """Second opinion when the lamp makes the ball glow: strongest brightness step along rays from the centre."""
-    a = np.linspace(0, 2 * math.pi, 120, endpoint=False)
-    r = np.arange(0.6 * radius, 1.4 * radius, 1.0)
-    px = (cx + np.outer(np.cos(a), r)).astype(np.float32)
-    py = (cy + np.outer(np.sin(a), r)).astype(np.float32)
+RAYS = np.linspace(0, 2 * math.pi, 180, endpoint=False)
+RAY_COS, RAY_SIN = np.cos(RAYS), np.sin(RAYS)
+
+
+def ring_edges(gray, cx, cy, radius, reach):
+    """The strongest brightness step along rays from the centre, within 'reach' px of the expected outline."""
+    r = np.arange(radius - reach - 3, radius + reach + 3.1, 1.0)
+    px = (cx + np.outer(RAY_COS, r)).astype(np.float32)
+    py = (cy + np.outer(RAY_SIN, r)).astype(np.float32)
     h, w = gray.shape
     v = cv2.remap(gray, px, py, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
-    v = cv2.blur(v, (3, 3))
-    d = np.abs(v[:, 4:] - v[:, :-4])
+    s = cv2.blur(v, (3, 5))                           # along the outline and a little across it
+    d = np.abs(s[:, 4:] - s[:, :-4])
     d[(v[:, 4:] > GLARE) | (v[:, :-4] > GLARE)] = 0
-    k = d.argmax(axis=1)
-    i = np.arange(len(a))
-    x, y = px[i, k + 2], py[i, k + 2]
-    ok = (d[i, k] > 8) & (x > 3) & (x < w - 4) & (y > 3) & (y < h - 4)
-    return np.stack([x[ok], y[ok]], axis=1).astype(float)
+    k = np.clip(d.argmax(axis=1), 1, d.shape[1] - 2)
+    i = np.arange(len(RAYS))
+    a, b, c = d[i, k - 1], d[i, k], d[i, k + 1]
+    bend = a - 2 * b + c
+    fine = np.where(bend < -1e-3, np.clip((a - c) / (2 * bend - 1e-9), -0.5, 0.5), 0.0)     # between pixels
+    rr = r[k + 2] + fine
+    x, y = cx + rr * RAY_COS, cy + rr * RAY_SIN
+    ok = (b > 5) & (x > 3) & (x < w - 4) & (y > 3) & (y < h - 4)
+    return np.stack([x[ok], y[ok]], axis=1)
 
 
 def track_ball(gray, mask, cx, cy, radius):
-    """The ball near (cx, cy), or None."""
-    reach = 0.35 * radius
-    b = fit_ball(edge_points(mask, gray), mask, cx, cy, radius, reach)
-    if b is None or b[3] < 0.6:
-        c = fit_ball(ring_edges(gray, cx, cy, radius), mask, cx, cy, radius, reach, enough=25)
-        if c and (b is None or c[3] > b[3]):
-            b = c
-    return b
+    """The ball near (cx, cy), or None. Always the same method, so the answer never flips between two."""
+    b = fit_ball(ring_edges(gray, cx, cy, radius, 0.14 * radius), mask, cx, cy, radius, 0.14 * radius, enough=40)
+    if b is None or b[3] < 0.5:                       # not where we expected: look wider
+        b = (fit_ball(ring_edges(gray, cx, cy, radius, 0.4 * radius), mask, cx, cy, radius, 0.35 * radius, enough=40)
+             or fit_ball(edge_points(mask, gray), mask, cx, cy, radius, 0.35 * radius))
+    if b is None:
+        return None
+    c = fit_ball(ring_edges(gray, b[0], b[1], radius, 0.09 * radius), mask, b[0], b[1], radius, 0.09 * radius, enough=40)
+    return c or b                                     # second, closer look
 
 
 def fit_ball(pts, mask, cx, cy, radius, reach, enough=None):
@@ -617,6 +626,24 @@ def finish(teensy, cap, cfg):
     cv2.destroyAllWindows()
 
 
+LEARNED = os.path.join(HERE, "learned_shapes.json")
+
+
+def load_learned(path):
+    """Lap corrections from earlier runs, so a shape starts out good."""
+    try:
+        with open(LEARNED) as f:
+            path.learned = {s: {int(k): complex(*v) for k, v in m.items()} for s, m in json.load(f).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        path.learned = {}
+
+
+def save_learned(path):
+    with open(LEARNED, "w") as f:
+        json.dump({s: {k: [round(c.real, 5), round(c.imag, 5)] for k, c in m.items()}
+                   for s, m in path.learned.items() if m}, f)
+
+
 def open_log():
     """One line per camera frame in logs/, to tune the physics from real runs. Keeps the last 20."""
     try:
@@ -685,6 +712,7 @@ def main():
         cv2.createTrackbar("ball darkness %", "bouncer", int(cfg["dark_pct"]), 100, lambda v: None)
         paused = False
         ctl, path = C.Controller(), C.ShapePath()
+        load_learned(path)
         lift_top = highest_lift()
         lift = C.Glide(teensy.last_pose[2], LIFT_SPEED)     # mm above level, glides to lift.goal
         lift.goal = 0.0 if teensy.suspect else min(cfg["work_lift"], lift_top)
@@ -720,9 +748,11 @@ def main():
             want = [0.0, 0.0]
             if paused:
                 ctl.reset(); path.reset()
-            elif ctl.advance(dt, seen):         # physics + camera; physics alone if the ball is hidden
+            elif ctl.advance(dt, seen, min(1.0, max(0.0, (ball[3] - 0.4) / 0.4)) if ball else 1.0):         # physics + camera; physics alone if the ball is hidden
                 path.step(dt)
                 want = ctl.tilt(dt, cfg["gain"], path)
+                if seen and not ctl.rejected:
+                    path.learn(ctl.est[0], ctl.est[1], dt)
                 if path.active:
                     trail.append(ctl.est[:2])
             else:
@@ -742,7 +772,7 @@ def main():
             if log:
                 est = ctl.est or ("",) * 4
                 log.write(",".join(str(round(v, 4)) if isinstance(v, float) else str(v) for v in
-                                   (now, *(seen or ("", "")), *est, *tilt, lift.x, *path.target()[0], path.name,
+                                   (now, *(seen or ("", "")), *est, *tilt, lift.x, *path.target(plain=True)[0], path.name,
                                     int(ctl.rejected), *((ball[2], min(1.0, ball[3])) if ball else ("", "")))) + "\n")
             for m in teensy.messages():
                 if m.startswith("ERR") or m.startswith("HOLD"):
@@ -764,7 +794,7 @@ def main():
                 if len(trail) > 1:
                     pts = np.array([plate_mm_to_px(px, py, w, h, cfg, lift.x) for px, py in trail], np.int32)
                     cv2.polylines(vis, [pts], False, (255, 200, 0), 2)
-                cv2.drawMarker(vis, plate_mm_to_px(*path.target()[0], w, h, cfg, lift.x), (0, 0, 255), cv2.MARKER_CROSS, 16, 2)
+                cv2.drawMarker(vis, plate_mm_to_px(*path.target(plain=True)[0], w, h, cfg, lift.x), (0, 0, 255), cv2.MARKER_CROSS, 16, 2)
             if ctl.est and (not ball or ctl.rejected):                 # hidden: draw where physics says it is
                 cv2.circle(vis, plate_mm_to_px(*ctl.est[:2], w, h, cfg, lift.x), int(r_calc), (0, 165, 255), 2)
             pos = f"ball x {ctl.est[0]:+.0f} y {ctl.est[1]:+.0f} mm" if ctl.est else "no ball"
@@ -780,7 +810,10 @@ def main():
             vis[h - h // 4:, w - w // 4:] = cv2.cvtColor(sm, cv2.COLOR_GRAY2BGR)
             cv2.imshow("bouncer", vis)
             k = cv2.waitKey(1) & 0xFF
-            if k == ord('q'): break
+            if k == ord('q'):
+                save_learned(path)
+                break
+            elif k == ord('f'): path.learned = {}; print("Forgot the learned shape corrections.")
             elif k == ord(' '): paused = not paused
             elif k in (ord('+'), ord('=')): cfg["gain"] = round(min(3.0, cfg["gain"] + 0.1), 2)
             elif k == ord('-'): cfg["gain"] = round(max(0.1, cfg["gain"] - 0.1), 2)
