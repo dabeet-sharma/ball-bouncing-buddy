@@ -1,4 +1,4 @@
-// Ball Bouncer - Teensy 4.1 firmware v5 (6400 microsteps, faster hits)
+// Ball Bouncer - Teensy 4.1 firmware v5.1 (6400 microsteps, no lost steps at direction changes)
 // Two ways to move, both keep all 4 motors together so the plate never twists:
 //
 //   STREAMING (balancing):  M a1 a2 a3 a4
@@ -27,7 +27,7 @@ const int SIGN[4]     = {-1, -1, -1, -1};   // all 4 motors turned the wrong way
 
 // ---- safety limits ----
 const float MIN_DEG       = -20.0f;
-const float MAX_DEG       =  45.0f;     // the Pi uses a lower limit, measured with range_finder.py
+const float MAX_DEG       =  45.0f;     // the Pi uses a lower limit, measured by the calibration
 const float REST_MIN_DEG  = -65.0f;     // below MIN_DEG only pure lifts (all 4 equal), to and from rest
 const float LIFT_SPREAD   =   0.3f;     // 'equal' means within this many degrees
 const float TWIST_MAX     =   2.0f;     // |(M1+M3)-(M2+M4)|, degrees
@@ -44,14 +44,19 @@ const float VMAX = VMAX_DEG_S * STEPS_PER_DEG * TICK_US * 1e-6f;
 const float ACC  = ACC_DEG_S2 * STEPS_PER_DEG * TICK_US * 1e-6f * TICK_US * 1e-6f;
 const float PACE = 2.0f;                // streaming: spread each move over 2x the time between commands,
                                         // so the motors glide instead of stopping between commands
-const int DIR_WAIT_TICKS = 2;           // DIR change -> wait 8 us before stepping (DM542 needs 5)
+// v5.1: long waits around a direction change. With 8 us about one microstep was lost at every change, always
+// downwards: the plate sank up to 40 mm in 12 minutes (logs of 24 Dec). The motors stand still then, so it costs nothing.
+const int DIR_WAIT_TICKS = 25;          // DIR change -> wait 100 us before stepping (the driver's DIR input is slow at 3.3 V)
+const int DIR_HOLD_TICKS = 10;          // last step -> wait 40 us before changing DIR
+const int PULSE_TICKS = 2;              // a pulse is 8 us high, then at least 8 us low (up to 62k steps/s; hits need 41k)
 
 // ---- state ----
 volatile long  posSteps[4] = {0, 0, 0, 0};
 volatile long  tgtSteps[4] = {0, 0, 0, 0};    // streaming target / end of current timed move
 volatile float vel[4]      = {0, 0, 0, 0};
 volatile float frac[4]     = {0, 0, 0, 0};
-volatile bool  pulseHigh[4]= {false, false, false, false};
+volatile uint8_t pulse[4] = {0, 0, 0, 0};       // ticks until the next pulse may start
+volatile uint8_t hold[4]  = {0, 0, 0, 0};       // ticks until DIR may change
 volatile bool  dirFwd[4]   = {true, true, true, true};
 volatile uint8_t dirWait[4]= {0, 0, 0, 0};
 
@@ -76,6 +81,7 @@ inline void stepToward(int i, long want) {
   if (e == 0) return;
   bool fwd = e > 0;
   if (fwd != dirFwd[i]) {
+    if (hold[i]) return;
     dirFwd[i] = fwd;
     digitalWriteFast(DIR_PIN[i], (fwd == (SIGN[i] > 0)) ? HIGH : LOW);
     dirWait[i] = DIR_WAIT_TICKS;
@@ -83,7 +89,8 @@ inline void stepToward(int i, long want) {
   }
   if (dirWait[i]) return;
   digitalWriteFast(STEP_PIN[i], HIGH);
-  pulseHigh[i] = true;
+  pulse[i] = 2 * PULSE_TICKS;
+  hold[i] = DIR_HOLD_TICKS;
   posSteps[i] += fwd ? 1 : -1;
 }
 
@@ -100,11 +107,10 @@ void startNextTimed() {
 }
 
 void stepISR() {
-  bool justLow[4];
   for (int i = 0; i < 4; i++) {
-    justLow[i] = pulseHigh[i];          // a pulse that ends now: no new pulse this tick
-    if (pulseHigh[i]) { digitalWriteFast(STEP_PIN[i], LOW); pulseHigh[i] = false; }
+    if (pulse[i] && --pulse[i] == PULSE_TICKS) digitalWriteFast(STEP_PIN[i], LOW);
     if (dirWait[i]) dirWait[i]--;
+    if (hold[i]) hold[i]--;
   }
 
   if (timedActive || qLen > 0) {
@@ -113,7 +119,7 @@ void stepISR() {
     tk++;
     float s = (tk >= tN) ? 1.0f : 0.5f - 0.5f * cosf(3.14159265f * (float)tk / (float)tN);
     for (int i = 0; i < 4; i++) {
-      if (justLow[i]) continue;         // max 1 step every 2 ticks
+      if (pulse[i]) continue;           // the last pulse is not finished
       stepToward(i, tStart[i] + lroundf(s * (float)tDelta[i]));
     }
     if (tk >= tN) {
@@ -133,15 +139,14 @@ void stepISR() {
   }
   if (paceLeft > 0) { if (T > 0.0f) T = fmaxf(T, (float)paceLeft); paceLeft--; }
   for (int i = 0; i < 4; i++) {
-    if (justLow[i]) continue;
     if (T <= 0.0f && fabsf(vel[i]) < 0.02f) { vel[i] = 0; frac[i] = 0; continue; }
     float vWant = (T > 0.0f) ? err[i] / T : 0.0f;
     float v = vel[i];
     if (vWant > v) v = fminf(vWant, v + ACC); else v = fmaxf(vWant, v - ACC);
-    v = fmaxf(-0.5f, fminf(0.5f, v));
+    v = fmaxf(-0.2f, fminf(0.2f, v));
     vel[i] = v;
     frac[i] += v;
-    if (frac[i] >= 1.0f || frac[i] <= -1.0f) {
+    if (!pulse[i] && (frac[i] >= 1.0f || frac[i] <= -1.0f)) {
       bool fwd = frac[i] > 0;
       long before = posSteps[i];
       stepToward(i, before + (fwd ? 1 : -1));

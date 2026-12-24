@@ -1,4 +1,4 @@
-"""Ball Bouncer - ball physics, control and shapes (used by balance.py; no camera or motors in here).
+"""Ball Bouncer - ball physics, control and shapes (used by buddy.py; no camera or motors in here).
 
 Tilt convention is the same as balance.py: roll > 0 raises the BACK, pitch > 0 raises the RIGHT,
 x = toward the right (M4), y = toward the back (M3), in mm.
@@ -17,7 +17,7 @@ KD = 0.050                   # degrees per (mm/s) of ball speed
 ROLL_ACC = 85.0              # mm/s^2 the ball gains per degree of tilt (measured from the 24 Dec log; theory 3/5 g = 103)
 DELAY = 0.060                # s from 'the ball moved' to 'the plate reacted' (camera + USB + motors)
 OBSERVER = 9.0               # how fast the camera corrects the physics (rad/s): lower = smoother
-LEVEL_MAX = 2.5              # most the learned 'true level' may differ from zero, degrees
+LEVEL_MAX = 4.5              # most the learned 'true level' may differ from zero, degrees (3.5 was seen on 24 Dec)
 COAST = 0.6                  # s to keep going on physics alone when the camera loses the ball
 JUMP = 8.0                   # mm; a ball can't be further than this from where physics expects it one frame later
 JUMP_GROW = 150.0            # mm/s; ...plus this much for every second it was hidden
@@ -36,6 +36,7 @@ LEARN = 0.35                 # how much of the error that repeats every lap is c
 LEARN_WAVES = 8              # detail of the correction: this many waves per lap, both ways round
 LEARN_HZ = 1.2               # corrections faster than this are learned more and more carefully
 LEARN_MAX = 18.0             # mm, most a correction may move the target
+SPOT_SPEED = 45.0                                    # mm/s, moving to a place you picked
 RAMP = 1.5                                           # seconds to grow / shrink a shape
 
 
@@ -91,25 +92,41 @@ class ShapePath:
         self.key = self.next_key = None
         self.size, self.speed = SIZE_START, 1.0
         self.learned = {}               # "shape@speed" -> {wave: correction}, as a fraction of the size
+        self.spot = [Glide(0.0, SPOT_SPEED), Glide(0.0, SPOT_SPEED)]     # where the middle of it all is (x, y)
         self.reset()
 
     def reset(self):
         """Ball lost: start again from the middle."""
         self.r = self.u = self.rate = 0.0       # present size (mm), place on the path (laps), laps/s
         self.key = None
+        for g in self.spot:
+            g.x = g.v = g.goal = 0.0
 
     @property
     def name(self):
-        return SHAPES[self.next_key][0] if self.next_key else "centre"
+        return SHAPES[self.next_key][0] if self.next_key else "your spot" if self.at_spot else "middle"
 
     @property
     def active(self):
-        return self.next_key is not None or self.key is not None
+        return self.next_key is not None or self.key is not None or not all(g.there for g in self.spot)
+
+    @property
+    def at_spot(self):
+        return any(g.goal for g in self.spot)
 
     def choose(self, key):
         self.next_key = key
+        self.go_to(0.0, 0.0)
+
+    def go_to(self, x, y):
+        """Hold the ball at this place on the plate (mm), instead of in the middle."""
+        n = math.hypot(x, y)
+        k = min(1.0, SIZE_MAX / n) if n else 1.0
+        self.spot[0].goal, self.spot[1].goal = x * k, y * k
 
     def step(self, dt):
+        for g in self.spot:
+            g.step(dt)
         if self.key != self.next_key and self.r <= 0.0:
             self.key, self.u, self.rate = self.next_key, 0.0, 0.0
         if self.key is None:
@@ -147,8 +164,10 @@ class ShapePath:
     def target(self, ahead=0.0, plain=False):
         """Position, speed and acceleration of the point, 'ahead' seconds from now.
         plain=True: the true shape, without the learned correction."""
+        a, b = self.spot
         if self.key is None:
-            return (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)
+            return (a.x, b.x), (a.v, b.v), (0.0, 0.0)
+        at, going = complex(a.x, b.x), complex(a.v, b.v)
         f, u, h, k = SHAPES[self.key][1], self.u + self.rate * ahead, 0.002, self.r * self.rate
         a, b, c = f(u - h), f(u), f(u + h)
         pos = self.r * complex(*b)
@@ -159,6 +178,7 @@ class ShapePath:
                 turn = 2j * math.pi * n * self.rate
                 w = self.r * m * cmath.exp(2j * math.pi * n * u)
                 pos, vel, acc = pos + w, vel + turn * w, acc + turn * turn * w
+        pos, vel = pos + at, vel + going
         return (pos.real, pos.imag), (vel.real, vel.imag), (acc.real, acc.imag)
 
 
@@ -243,7 +263,7 @@ class Controller:
 
     def tilt(self, dt, gain, path):
         x, y, vx, vy = self.est
-        off, speed = math.hypot(x, y), math.hypot(vx, vy)
+        off, speed = math.hypot(x - path.spot[0].x, y - path.spot[1].x), math.hypot(vx, vy)
         if path.active:
             self.still, self.resting = 0.0, False
         elif self.resting:

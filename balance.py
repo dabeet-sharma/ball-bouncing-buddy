@@ -27,6 +27,7 @@ TWIST_MAX = 1.9              # degrees, just inside the Teensy's own twist check
 UP, DOWN = 1, 2              # codes for the arrow keys (see ui.py)
 RAISE_MAX = 75.0             # most the arms may be raised from the resting position, degrees
 RAISE_SPEED = 15.0           # top speed of the raise and lower moves, degrees per second
+LOWEST = 65.0                # degrees below horizontal, the Teensy goes no lower
 REST_GUESS = 45.0            # resting position, degrees below horizontal, until the calibration measures it
 
 # ---------------- extra height (balancing gains, smoothing and shapes are in control.py) ----------------
@@ -42,6 +43,7 @@ DEFAULT_CFG = {
     "min_r": 6, "max_r": 200,   # ball radius limits, px (about 94 at working height, 165 with the plate down)
     "exposure": 80,          # fixed exposure, 0.1 ms units (80 = 8 ms), so the threshold stays valid
     "trim_roll": 0.0, "trim_pitch": 0.0, "gain": 1.0,
+    "parked": None,          # after a clean finish: degrees below zero where the Teensy left the plate
     # measured by the calibration in buddy.py:
     "down_deg": None,        # from horizontal down to where the plate touches the towers, degrees
     "motor_max": None,       # highest safe crank angle
@@ -113,6 +115,7 @@ class Teensy:
         self.above_rest = 0.0                  # where all 4 cranks are, degrees above the start position
         self.zero_at = 0.0                     # where the Teensy's zero is, same scale
         self.suspect = False                   # True if the way up did not match the measured way down
+        self.sunk = 0.0                        # mm the plate is lower than the motors were told (seen by the camera)
         self.up = False                        # True once you confirmed the cranks are horizontal
         if dry:
             return
@@ -173,6 +176,25 @@ class Teensy:
                          "48 V OFF, then: 1. ./upload_firmware.sh   2. on every driver switch SW6 ON (SW5 off, SW6 on, SW7 off, SW8 on).")
         self.above_rest, self.zero_at = 0.0, rest
 
+    def where(self):
+        """The 4 motor angles the Teensy remembers (all 0 after it was restarted), or None."""
+        if not self.ser:
+            return None
+        t0 = time.time()
+        self.cmd("?")
+        while time.time() - t0 < 1.0:
+            for m in self.messages():
+                p = m.split()
+                if len(p) == 6 and p[0] == "A":
+                    return [float(v) for v in p[1:5]]
+            time.sleep(0.005)
+        return None
+
+    def recall(self, down):
+        """The Teensy still knows its zero from the last run, and the plate rests 'down' degrees below it."""
+        self.above_rest, self.zero_at, self.up, self.suspect = 0.0, down, True, False
+        self.last, self.last_pose = [-down] * 4, (0.0, 0.0, 0.0)
+
     @staticmethod
     def _arrived(m, rel):
         p = m.split()
@@ -193,8 +215,10 @@ class Teensy:
         raise RuntimeError(f"Teensy did not confirm '{ask}'. Switch the 48 V off.")
 
     def all_to(self, deg):
-        """All 4 cranks together (pure lift, no tilt) to 'deg' above the start position. Small steps only."""
-        deg = max(0.0, min(self.zero_at + 44.0 if self.up else RAISE_MAX, deg))     # Teensy stops at 45
+        """All 4 cranks together (pure lift, no tilt) to 'deg' above the start position. Small steps only.
+        Once you confirmed horizontal, the limits count from there: the start position may have been too high."""
+        lo, hi = (self.zero_at - LOWEST, self.zero_at + 44.0) if self.up else (0.0, RAISE_MAX)     # Teensy stops at 45
+        deg = max(lo, min(hi, deg))
         self.above_rest = deg
         self.last = [deg - self.zero_at] * 4
         self.cmd("M " + " ".join(f"{v:.3f}" for v in self.last))
@@ -428,8 +452,9 @@ def camera_setup(cap, cfg):
             clicks.append(min(d, key=d.get))
 
     cv2.setMouseCallback("bouncer", on_mouse, None)
-    steps = ["Stand at the FRONT. Put your hand over the FRONT edge of the plate,",
-             "Now put your hand over the RIGHT edge of the plate (your right),"]
+    oops = ""
+    steps = [("Where is the front?", "Stand at the cable side and hold your hand over the edge of the plate nearest to you."),
+             ("Where is the right?", "Now hold your hand over the edge on your right.")]
     while len(clicks) < 2:
         gray = grab_gray(cap)
         if gray is None:
@@ -437,14 +462,15 @@ def camera_setup(cap, cfg):
         h, w = gray.shape
         cv2.setMouseCallback("bouncer", on_mouse, (h, w))
         vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-        put(vis, [f"Camera setup {len(clicks) + 1} of 2", steps[len(clicks)], "then click the edge of this picture where your hand appears."])
+        what, how = steps[len(clicks)]
+        put(vis, [what, oops + how, "Then click the side of the picture where your hand appears."])
         cv2.imshow("bouncer", vis)
         if (cv2.waitKey(1) & 0xFF) == ord('q'):
             return False
         if len(clicks) == 2:
             f, r = clicks
             if EDGE_VEC[f][0] * EDGE_VEC[r][0] + EDGE_VEC[f][1] * EDGE_VEC[r][1] != 0:
-                print("Front and right must be neighbouring edges, not the same or opposite. Try again.")
+                oops = "Front and right must be neighbours. Let's try again. "
                 clicks.clear()
     cfg["front_edge"], cfg["right_edge"] = clicks
     save_cfg(cfg)
@@ -452,7 +478,7 @@ def camera_setup(cap, cfg):
     return True
 
 
-def move_all(teensy, target, cap=None, note="Space = stop"):
+def move_all(teensy, target, cap=None, note="Press Space to stop at any time"):
     """Raise or lower all 4 arms together along a sine curve: slow start, slow stop.
     Returns False if stopped with q or space."""
     a0, d = teensy.above_rest, target - teensy.above_rest
@@ -462,7 +488,7 @@ def move_all(teensy, target, cap=None, note="Space = stop"):
         u = min(1.0, (time.time() - t0) / secs)
         teensy.all_to(a0 + d * (0.5 - 0.5 * math.cos(math.pi * u)))
         if cap is not None:
-            show(cap, ["GOING UP" if d > 0 else "GOING DOWN", note])
+            show(cap, ["Going up" if d > 0 else "Going down", note])
             if (cv2.waitKey(1) & 0xFF) in (ord('q'), ord(' ')):
                 return False
         check_errors(teensy)
@@ -487,8 +513,9 @@ def check_errors(teensy):
 
 def jog(teensy, cap, lines, lowest, highest, step=1.0):
     """You move all 4 arms with the up / down arrows (or u / j) until it's right. Enter -> True, q -> False."""
+    limit, t_limit = "", 0.0
     while True:
-        show(cap, lines + [f"cranks at {teensy.above_rest - teensy.zero_at:+.1f}°" if teensy.up else
+        show(cap, lines + ([limit] if time.time() - t_limit < 3 else []) + [f"cranks at {teensy.above_rest - teensy.zero_at:+.1f}°" if teensy.up else
                            f"raised {teensy.above_rest:.1f}°"])
         teensy.all_to(teensy.above_rest)              # keep talking so the Teensy knows we're here
         check_errors(teensy)
@@ -499,7 +526,10 @@ def jog(teensy, cap, lines, lowest, highest, step=1.0):
             return True
         if k in (UP, DOWN, ord('u'), ord('j')):
             goal = teensy.above_rest + (step if k in (UP, ord('u')) else -step)
-            if not move_all(teensy, max(lowest, min(highest, goal)), cap):
+            if not lowest - 0.01 <= goal <= highest + 0.01:
+                limit, t_limit = "This is as far as it may go in this step.", time.time()
+            goal = max(lowest, min(highest, goal))
+            if goal != teensy.above_rest and not move_all(teensy, goal, cap):
                 return False
 
 
@@ -511,7 +541,7 @@ def raise_to_level(teensy, cap, cfg):
     if not move_all(teensy, known or REST_GUESS - 10, cap):
         return False
     while True:
-        if not jog(teensy, cap, ["Are all 4 cranks horizontal?", "Move them with ↑ and ↓ until they are, then press Enter"], 0.0, RAISE_MAX):
+        if not jog(teensy, cap, ["Are all 4 cranks horizontal?", "Look from the side and use the arrows until they are."], 0.0, RAISE_MAX):
             return False
         if teensy.above_rest >= 10.0:
             break
@@ -529,10 +559,10 @@ def raise_to_level(teensy, cap, cfg):
 def find_touchdown(teensy, cap, cfg):
     """Lower in small steps until you see the plate touch the towers; saves the way down."""
     if not move_all(teensy, teensy.zero_at - (REST_GUESS - 15), cap,
-                    "Press Space if it touches the towers"):
+                    "Press Space if the plate touches the towers"):
         pass                                          # stopped by hand: go on from here
-    if jog(teensy, cap, ["Is the plate just touching the towers?", "Lower it with ↓ until it does, then press Enter"],
-           max(0.0, teensy.zero_at - 65.0), teensy.zero_at):
+    if jog(teensy, cap, ["Is the plate just touching the towers?", "Lower it with the down arrow until it does."],
+           teensy.zero_at - LOWEST, teensy.zero_at):
         down = teensy.zero_at - teensy.above_rest
         if down > 15.0:
             cfg["down_deg"] = round(down, 2)
@@ -543,6 +573,11 @@ def find_touchdown(teensy, cap, cfg):
     return False
 
 
+def lost_degrees(mm):
+    """Crank degrees that belong to a plate that sank this many mm."""
+    return plate_to_motors(0, 0, 18.0)[0] - plate_to_motors(0, 0, 18.0 - min(45.0, mm))[0] if mm > 0 else 0.0
+
+
 def go_down(teensy, cap, cfg):
     """Finish: back onto the towers. Measured from the horizontal position you confirmed, not from
     the number of steps on the way up, so skipped steps can't push the plate into the towers."""
@@ -550,12 +585,13 @@ def go_down(teensy, cap, cfg):
         move_all(teensy, 0.0, cap, "Press Space the moment it touches the towers")
     elif teensy.zero_at > 0:                          # (0 = --levelstart or --dry: nothing to lower)
         if cfg["down_deg"]:
-            move_all(teensy, max(0.0, teensy.zero_at - cfg["down_deg"]), cap, "Space = stop here")
+            down = max(0.0, min(LOWEST, cfg["down_deg"]) - lost_degrees(teensy.sunk))     # it is part of the way down already
+            move_all(teensy, teensy.zero_at - down, cap, "Press Space if it already rests on the towers")
         else:
             find_touchdown(teensy, cap, cfg)
 
 
-def smooth_moves(teensy, cap, keyframes, hz=50, can_stop=True, title="CALIBRATION WIGGLE", ease=True):
+def smooth_moves(teensy, cap, keyframes, hz=50, can_stop=True, title="Moving", ease=True):
     """Move through (roll, pitch, lift, seconds) keyframes with smooth easing. q/space aborts."""
     cur = teensy.last_pose                      # start from wherever the plate is now
     for (r1, p1, l1, secs) in keyframes:
@@ -569,7 +605,7 @@ def smooth_moves(teensy, cap, keyframes, hz=50, can_stop=True, title="CALIBRATIO
             gray = grab_gray(cap)
             if gray is not None:
                 vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-                put(vis, [title, "Space = stop if anything binds" if can_stop else ""])
+                put(vis, [title, "Press Space if anything binds" if can_stop else ""])
                 cv2.imshow("bouncer", vis)
             k_ = cv2.waitKey(1) & 0xFF
             if can_stop and k_ in (ord('q'), ord(' ')):

@@ -19,6 +19,7 @@ PLATE_SPEED_MAX = 250.0      # mm/s at contact
 HEIGHT_SCALE = 1.055         # heights looked this much too big (gravity measured 10350 instead of 9810, 218 flights)
 DRAG = 0.131e-3              # air drag on a 40 mm, 2.7 g ball: slows it by DRAG * speed^2 (1/mm)
 TILT_MAX = 4.0               # degrees, to steer the ball
+TILT_TOTAL = 6.0             # degrees, steering and correcting a crooked plate together
 BOUNCINESS = 0.79            # speed out / speed in on a still plate (first guess, then measured)
 # Steering. 315 hits (24 Dec) show that sideways speed mostly dies or even turns round in a bounce, and that a tilt
 # acts at only a third. The old gains (1.3 and 1.1) over-corrected: the ball zig-zagged. These stay calm for every
@@ -173,8 +174,10 @@ def plan_hit(land, height, bounce, level=(0.0, 0.0), extra=0.0, top_speed=PLATE_
     t_up = 2 * (bounce * v_in + (1 + bounce) * v_plate) / G
     push = (1 + bounce) * (v_in + v_plate)
     lim = math.radians(TILT_MAX)
-    tilt = [(STEER_SPEED * v + STEER_POS * p / t_up) / push - math.radians(o)
-            for p, v, o in ((y, vy, level[0]), (x, vx, level[1]))]
-    n = math.hypot(*tilt)
+    steer = [(STEER_SPEED * v + STEER_POS * p / t_up) / push for p, v in ((y, vy), (x, vx))]
+    n = math.hypot(*steer)
     k = min(1.0, lim / n) if n > 0 else 1.0
-    return v_plate, stroke, math.degrees(tilt[0] * k), math.degrees(tilt[1] * k)
+    tilt = [math.degrees(s * k) - o for s, o in zip(steer, level)]    # a crooked plate must not use up the steering
+    n = math.hypot(*tilt)
+    k = min(1.0, TILT_TOTAL / n) if n > 0 else 1.0
+    return v_plate, stroke, tilt[0] * k, tilt[1] * k

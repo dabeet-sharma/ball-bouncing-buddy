@@ -39,21 +39,24 @@ Stand at the FRONT (cable side) looking down:
 - Teensy pins are 3.3 V; the DM542 has accepted 3.3 V signals so far. Never feed 5 V into Teensy pins.
 
 ## Software (this folder)
-- `bouncer_firmware/bouncer_firmware.ino` (v5: 6400 microsteps, faster hits) — Teensy. 6400 × 5 = 32000 steps per output rev. `H` answers `OK home 6400`; the Pi refuses to run otherwise.
+- `bouncer_firmware/bouncer_firmware.ino` (v5.1: 6400 microsteps, long DIR wait) — Teensy. 6400 × 5 = 32000 steps per output rev. `H` answers `OK home 6400`; the Pi refuses to run otherwise.
   - `M a1 a2 a3 a4` streaming targets (balancing). All motors' speeds are scaled to arrive together.
   - `T ms a1 a2 a3 a4` timed move, cosine profile, queued back to back (bouncing hits).
   - `Z` zero here, `H d` = resting on the towers, cranks d° below horizontal, `S`/`X` stop & clear queue, `?` report.
   - Safety enforced on the Teensy: each motor −20°…+45° (pure lifts may go down to −65°, to and from rest), refuses non-flat poses
     (|(M1+M3)−(M2+M4)| > 2°), streaming 120°/s, timed moves ≤ 460°/s peak, holds if the Pi is silent 0.5 s.
   - `SIGN[]` per motor: set −1 for a motor that turns the wrong way.
-- **`python3 buddy.py` is the only program to run.** One window; every key is shown at the bottom and can be clicked.
-  - Launch: start screen → guided calibration (horizontal, bottom, back up, top, tilt check) → balance or bounce. `s` on the start
-    screen uses the last calibration, `c` redoes the camera setup, `k` calibrates again later. Results: `down_deg`, `motor_max`, `work_lift`.
-  - Keys: n balance, m bounce, arrows up/down height (u/j also work), + / - shape size or number of hits, arrows left/right speed,
-    0-5 shapes, b start/stop bouncing, 1-4 bounce height 120/200/350/500 mm, a repeat, space pause, h more controls, q quit (goes down).
+- **`python3 buddy.py` is the only program to run.** One window with sliders, switches and buttons; keys work too (listed in Settings).
+  - Launch: nothing switched off since the last clean finish (Teensy still at `parked`) → Start, no calibration. Teensy restarted or 48 V was off →
+    "Set zero": only confirm horizontal, `down_deg` and `motor_max` are reused. Full calibration only the first time or on request.
+  - All limits count from the confirmed horizontal (down to 65 degrees), never from where the plate was at startup.
+  - Straighten a crooked plate: quit, 48 V off (arms rest on the towers) and on, then "Set zero".
+  - Bounce height: any mm from 80 to 350 (slider, - / + = 1 mm, arrows up/down = 10 mm, left/right = 1 mm, 1-4 = 120/200/300/350).
+  - Balance: 0-5 shapes, or click on the picture and the ball goes there. Space pause, b start/stop, n/m mode, a repeat, h settings, F11, q quit.
   - Self start = push, one free bounce, then quick 60 ms hits until it is high enough.
   - Logs every frame to logs/buddy_*.csv (keeps 20); hits, results, tilt and level are in the `note` column.
-- `ui.py` — draws the window in a separate process, so it never slows the control loop. BUDDY_SCALE=0.8 makes the window smaller.
+- `ui.py` — the window (PyQt5, font Inter), in a separate process, so it never slows the control loop. It sends keys, or ("set", name, value),
+  which `Buddy.set` checks and limits. Tall and wide layouts. BUDDY_SCALE=0.8 makes the window smaller.
 - `balance.py` — the machine: settings, plate IK, Teensy link, camera, ball finding (threshold relative to the ceiling `dark_pct`, circle fit
   near where physics predicts the ball), slow moves up from and down to the towers. roll > 0 raises M3 (back), pitch > 0 raises M4 (right).
 - `control.py` — balancing physics (predicts through delay and short camera losses, learns true level), gains, resting hold, shape paths
@@ -61,7 +64,7 @@ Stand at the FRONT (cable side) looking down:
 - `bounce.py` — ball in 3D from its size, flight and landing prediction, hit planning, all bounce constants.
 - `old_versions/` — the earlier separate programs (balance, bounce, range_finder, bounce_tools, ball_follow) and firmware v4.
 - `camera_test.py`, `motor_test/` — first hardware tests. `early_experiments/` — the first camera test (15 Nov 2026) and ball-finding programs (23 Dec).
-- Needs: `sudo apt install python3-opencv v4l-utils python3-serial`.
+- Needs: `sudo apt install python3-opencv python3-pyqt5 python3-serial fonts-inter v4l-utils`.
 
 ## Rules when changing things
 - Never send motor angles that don't come from the plate IK (`plate_to_motors`) — independent arm moves
@@ -85,6 +88,20 @@ Stand at the FRONT (cable side) looking down:
   yet known which. buddy.py now notes "level moved" after each run. Pen marks across crank and shaft would tell.
 - Real run 24 Dec 05:42 (two-window version, firmware v5): 126 hits in a row. Asked 200 mm: median 200; asked 350 mm: median 347 (max 401),
   landing spread 26 mm per axis. 500 mm: only one hit so far. Deader balls may top out near 400 mm.
-- One-window buddy.py: opens on the real screen (window must not be placed with moveWindow: the desktop starts at 1920,918).
-  Calibration at launch is only tested in simulation so far.
+- Real run 24 Dec 06:29 (calibration at launch works on the real machine): record 191 hits; asked 200 mm: median 203.
+- THE PLATE SANK AND GOT CROOKED while running (up to 40 mm in 12 min, 24 Dec 09:44 log; seen in the size of the resting ball). Only while moving,
+  only downwards, about 1 microstep per up/down cycle. Most likely cause: firmware v5 waited only 8 us after a DIR change, too short for the driver
+  input at 3.3 V. Replaying the logs with a slow DIR input gives the same loss (5.6 deg against 5.9 real). Firmware v5.1 waits 100 us (simulated: no loss).
+  If it still sinks with v5.1: look for a slipping crank (pen lines), or drive the DM542 inputs with 5 V through a 74HCT245.
+- Safety net on the Pi: `check_height` measures the real plate height from the resting ball; the way down is shortened by what was lost.
+- Landings were 9 mm to the right (M4) on average at every height: `bounce_aim` learns and corrects that.
+- Real run 24 Dec 09:44: 150 of 150 hits twice (about 220 and 255 mm), new window and "Set zero" work on the real machine.
+- Real run 24 Dec 10:23 with firmware v5.1: THE SINKING IS GONE (resting ball 151.6 mm at 147 s, 151.7 mm at 585 s). 149 hits at 298 mm, 150 of 150 at 250 mm.
+- In that log 29 of 314 pushes (goal 250 to 298) were skipped: the curve check (8 mm) rejected them, because the ball's size is noisy high up.
+  The push now accepts 14 mm (ROUGH), learning still 8 (CLEAN). Weighting far sightings less was tried: worse timing. Simulated only so far.
+- Top height: at full push (480 mm/s) every hit, asked 500 mm gave median 363, max 400 (24 Dec 09:44, 6 hits). 500 needs roughly 590 mm/s.
+- Fixed after that log (simulated with a 3.4 degree crooked plate): steering keeps its own 4 degrees on top of the
+  level (TILT_TOTAL 6), LEVEL_MAX 4.5, new ball caught faster, heights judged by the goal at the time of the hit, extra push remembered
+  per height (`bounce_extras`), a warning when the plate is more than 2.5 degrees off.
+- The window must not be placed with move(): the desktop starts at 1920,918 and the screen is upright, 1024 x 1280.
 - Version history is in git (tags v1, v2, ...). old_versions/ and logs/ are not in git.

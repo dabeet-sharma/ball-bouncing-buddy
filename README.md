@@ -8,13 +8,13 @@ A four-arm robot that balances a table-tennis ball on a clear plate, rolls it al
 
 | | Result |
 |---|---|
-| Longest run | **187 bounces in a row** |
+| Longest run | **191 bounces in a row** |
 | Asked for 200 mm bounces | median 200 mm (77 bounces) |
 | Asked for 350 mm bounces | median 347 mm (40 bounces) |
 | Starting | pops the ball off the plate and starts bouncing by itself |
 | Shapes | circle, square, triangle, star, figure 8 |
 
-500 mm bounces are built in and work in simulation. On the real machine they are still being tuned.
+The slider goes up to 350 mm: above that the plate cannot push hard enough to be reliable.
 
 ## How it works
 
@@ -40,12 +40,12 @@ Pins, wiring, driver switches and geometry are in the [project notes](NOTES.md).
 ## Run it
 
 ```bash
-sudo apt install python3-opencv python3-serial python3-pil v4l-utils
+sudo apt install python3-opencv python3-pyqt5 python3-serial fonts-inter v4l-utils
 ./upload_firmware.sh     # once, with the 48 V off (needs arduino-cli and teensy_loader_cli)
 python3 buddy.py
 ```
 
-It starts with a guided calibration. Every control is shown at the bottom of the window.
+It starts with a guided calibration. After that, everything is a slider, a switch or a button: drag to any bounce height from 80 to 350 mm, or click on the picture and the ball rolls there.
 
 ![Calibration](docs/calibration.png)
 
