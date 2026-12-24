@@ -26,8 +26,8 @@ import control as C
 from ui import Link, UP, DOWN, LEFT, RIGHT, GOALS
 
 G = K.G
-HEIGHT_MIN, HEIGHT_MAX = 80.0, 350.0
-PRESETS = {"1": 120.0, "2": 200.0, "3": 300.0, "4": 350.0}          # quick keys; every mm in between works too
+HEIGHT_MIN, HEIGHT_MAX = 80.0, 300.0
+PRESETS = {"1": 120.0, "2": 200.0, "3": 250.0, "4": 300.0}          # quick keys; every mm in between works too
 LEARN_AIM = 0.04                                    # how fast a landing spot that is always off the middle is corrected
 LEARN_AT = np.array([80.0, 150.0, 250.0, 350.0, 500.0])              # heights at which the extra push is remembered
 PLATE_TOP = 32.0                                    # mm above level, highest point of a hit
@@ -49,6 +49,8 @@ class Buddy:
         self.t, self.cap, self.cfg, self.link, self.log = t, cap, cfg, link, log
         self.ctl, self.path, self.eye, self.fly = C.Controller(), C.ShapePath(), K.Eye(cfg), K.Flight()
         B.load_learned(self.path)
+        self.path.size = float(np.clip(cfg.get("shape_size", C.SIZE_START), C.SIZE_MIN, C.SIZE_MAX))     # as it was last time
+        self.path.speed = round(float(np.clip(cfg.get("shape_speed", 1.0), C.SPEED_MIN, C.SPEED_MAX)), 1)
         self.lift_top = B.highest_lift()
         self.work_lift = 0.0 if t.suspect else min(cfg["work_lift"], self.lift_top)
         self.lift = C.Glide(t.last_pose[2], B.LIFT_SPEED)
@@ -485,8 +487,8 @@ class Buddy:
         elif name == "auto": self.auto = bool(value)
         elif name == "lift":
             if self.mode == "BALANCE" and not self.t.suspect: self.lift.goal = self.work_lift = clip(0.0, self.lift_top)
-        elif name == "size": self.path.size = clip(C.SIZE_MIN, self.size_max())
-        elif name == "speed": self.path.speed = clip(C.SPEED_MIN, C.SPEED_MAX, 1)
+        elif name == "size": self.path.size = cfg["shape_size"] = clip(C.SIZE_MIN, self.size_max())
+        elif name == "speed": self.path.speed = cfg["shape_speed"] = clip(C.SPEED_MIN, C.SPEED_MAX, 1)
         elif name == "gain": cfg["gain"] = clip(0.1, 3.0, 1)
         elif name == "dark_pct": cfg["dark_pct"] = int(clip(40, 97))
         elif name in ("trim_roll", "trim_pitch"): cfg[name] = clip(-2.0, 2.0, 1)

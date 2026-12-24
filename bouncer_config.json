@@ -10,29 +10,31 @@
   "trim_roll": 0.0,
   "trim_pitch": 0.0,
   "gain": 1.0,
-  "parked": 30.0,
+  "parked": null,
   "down_deg": 30.0,
   "motor_max": 41.0,
   "work_lift": 36.0,
   "r_rest_px": null,
   "bounce_level": [
-    1.294,
-    -0.109
+    1.312,
+    0.139
   ],
-  "best_hits": 191,
-  "bounce_height": 296.0,
-  "bounce_goal": 150,
+  "best_hits": 500,
+  "bounce_height": 299.0,
+  "bounce_goal": 500,
   "start_wait": 66.0,
   "bounce_extras": [
-    13.5,
-    73.9,
-    75.7,
-    79.9,
-    119.7
+    13.9,
+    -10.1,
+    95.7,
+    96.3,
+    119.8
   ],
-  "crooked": 1.6,
+  "crooked": 2.6,
   "bounce_aim": [
-    11.51,
-    -5.0
-  ]
+    20.0,
+    -7.56
+  ],
+  "shape_size": 55.0,
+  "shape_speed": 2.0
 }

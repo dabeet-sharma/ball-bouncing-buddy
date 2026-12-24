@@ -51,12 +51,12 @@ Stand at the FRONT (cable side) looking down:
     "Set zero": only confirm horizontal, `down_deg` and `motor_max` are reused. Full calibration only the first time or on request.
   - All limits count from the confirmed horizontal (down to 65 degrees), never from where the plate was at startup.
   - Straighten a crooked plate: quit, 48 V off (arms rest on the towers) and on, then "Set zero".
-  - Bounce height: any mm from 80 to 350 (slider, - / + = 1 mm, arrows up/down = 10 mm, left/right = 1 mm, 1-4 = 120/200/300/350).
+  - Bounce height: any mm from 80 to 300 (slider, - / + = 1 mm, arrows up/down = 10 mm, left/right = 1 mm, 1-4 = 120/200/250/300).
   - Balance: 0-5 shapes, or click on the picture and the ball goes there. Space pause, b start/stop, n/m mode, a repeat, h settings, F11, q quit.
   - Self start = push, one free bounce, then quick 60 ms hits until it is high enough.
   - Logs every frame to logs/buddy_*.csv (keeps 20); hits, results, tilt and level are in the `note` column.
 - `ui.py` — the window (PyQt5, font Inter), in a separate process, so it never slows the control loop. It sends keys, or ("set", name, value),
-  which `Buddy.set` checks and limits. Tall and wide layouts. BUDDY_SCALE=0.8 makes the window smaller.
+  which `Buddy.set` checks and limits. Tall and wide layouts, the main buttons always in one row at the bottom (`dock`). BUDDY_SCALE=0.8 makes the window smaller.
 - `balance.py` — the machine: settings, plate IK, Teensy link, camera, ball finding (threshold relative to the ceiling `dark_pct`, circle fit
   near where physics predicts the ball), slow moves up from and down to the towers. roll > 0 raises M3 (back), pitch > 0 raises M4 (right).
 - `control.py` — balancing physics (predicts through delay and short camera losses, learns true level), gains, resting hold, shape paths
@@ -98,7 +98,12 @@ Stand at the FRONT (cable side) looking down:
 - Real run 24 Dec 09:44: 150 of 150 hits twice (about 220 and 255 mm), new window and "Set zero" work on the real machine.
 - Real run 24 Dec 10:23 with firmware v5.1: THE SINKING IS GONE (resting ball 151.6 mm at 147 s, 151.7 mm at 585 s). 149 hits at 298 mm, 150 of 150 at 250 mm.
 - In that log 29 of 314 pushes (goal 250 to 298) were skipped: the curve check (8 mm) rejected them, because the ball's size is noisy high up.
-  The push now accepts 14 mm (ROUGH), learning still 8 (CLEAN). Weighting far sightings less was tried: worse timing. Simulated only so far.
+  The push now accepts 14 mm (ROUGH), learning still 8 (CLEAN). Weighting far sightings less was tried: worse timing. Works on the real machine, see below.
+- Real run 24 Dec 10:56: RECORD 500 of 500 hits (84 to 300 mm), 100 of 100 at 250 mm; one run lost after 70 at 300 mm. Skipped pushes 3 of 408 (was 29 of 314),
+  landings on average within 5 mm of the middle at 250 and 300 mm, no sinking. So ROUGH and `bounce_aim` work on the real machine.
+- Circles (24 Dec logs, size 55): at speed 1.9 the ball's speed varies about 9%, at speed 1.0 20 to 36%, in v12 as well as now. Slow circles wobble once per
+  turn of the ball (126 mm): probably a ball that is heavier on one side. The app used to go back to speed 1.0 at every start; now it remembers
+  `shape_speed` and `shape_size`. Tried in simulation and dropped (sometimes lost the ball): cancelling that push, a slower start, gliding corrections.
 - Top height: at full push (480 mm/s) every hit, asked 500 mm gave median 363, max 400 (24 Dec 09:44, 6 hits). 500 needs roughly 590 mm/s.
 - Fixed after that log (simulated with a 3.4 degree crooked plate): steering keeps its own 4 degrees on top of the
   level (TILT_TOTAL 6), LEVEL_MAX 4.5, new ball caught faster, heights judged by the goal at the time of the hit, extra push remembered

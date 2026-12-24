@@ -5,7 +5,7 @@ shared memory and numbers through a queue. Back come keys (numbers), ("set", nam
 switches, and ("click", x, y) from the picture during the camera setup.
 
 Everything is drawn in "points" on a canvas that is scaled to the window: 1000 x 1180 when the window is
-tall (controls under the picture), 1500 x 860 when it is wide (controls next to it).
+tall (sliders under the picture), 1500 x 860 when it is wide (sliders next to it). The buttons are always one row at the bottom.
 """
 import math, multiprocessing as mp, os, queue, time
 from collections import deque
@@ -409,6 +409,12 @@ def make_window(frame, states, keys):
                 for yy, xx in ((-0.55, 0.35), (0.55, -0.35)):
                     p.drawLine(QPointF(-r, yy * r), QPointF(r, yy * r))
                     p.setBrush(FILL); p.drawEllipse(QPointF(xx * r, yy * r), 0.34 * r, 0.34 * r); p.setBrush(Qt.NoBrush)
+            elif name == "balance":                           # a ball resting on the plate
+                p.drawLine(QPointF(-1.1 * r, 0.85 * r), QPointF(1.1 * r, 0.85 * r)); p.drawEllipse(QPointF(0, 0.02 * r), 0.62 * r, 0.62 * r)
+            elif name == "bounce":                            # a ball above the plate, and an arrow up
+                p.drawLine(QPointF(-1.1 * r, 0.95 * r), QPointF(1.1 * r, 0.95 * r)); p.drawEllipse(QPointF(-0.35 * r, -0.45 * r), 0.5 * r, 0.5 * r)
+                p.drawPolyline(QPolygonF([QPointF(0.42 * r, -0.45 * r), QPointF(0.8 * r, -0.9 * r), QPointF(1.18 * r, -0.45 * r)]))
+                p.drawLine(QPointF(0.8 * r, -0.85 * r), QPointF(0.8 * r, 0.45 * r))
             elif name in ("up", "down"):
                 d = -1 if name == "up" else 1
                 p.drawPolyline(QPolygonF([QPointF(-0.8 * r, -0.4 * d * r), QPointF(0, 0.45 * d * r), QPointF(0.8 * r, -0.4 * d * r)]))
@@ -452,17 +458,6 @@ def make_window(frame, states, keys):
             p.setPen(Qt.NoPen); p.setBrush(WHITE); p.drawEllipse(QPointF(x - 36 + 20 * u, y), 13.5, 13.5)
             self.spots.append(dict(rect=r.adjusted(-6, -6, 6, 6), kind="button", key=None, set=(name, not on), name=name))
 
-        def segments(self, p, r, items, chosen):
-            self.box(p, r, 13, FILL)
-            w = r.width() / len(items)
-            u = self.ease("segment", float(chosen), 18.0)
-            self.box(p, QRectF(r.x() + 3 + u * w, r.y() + 3, w - 6, r.height() - 6), 10.5, rgb("#636366"))
-            for i, (key, name, ok) in enumerate(items):
-                q = QRectF(r.x() + i * w, r.y(), w, r.height())
-                self.text(p, name, q.center().x(), q.center().y(), 17, DIM if not ok else WHITE if i == chosen or self.over(q) else GRAY,
-                          QFont.DemiBold if i == chosen else QFont.Medium, C)
-                self.spots.append(dict(rect=q, kind="button", key=key))
-
         def pill(self, p, x, y, s, size=17, color=WHITE, dot=None):
             """One short line on glass, centred on x."""
             w = self.wide_of(s, size, QFont.DemiBold) + 40 + (18 if dot else 0)
@@ -499,6 +494,9 @@ def make_window(frame, states, keys):
             video = QRectF(20, 20, 1093, 820) if self.wide else QRectF(20, 76, 960, 720)
             panel = QRectF(1133, 136, 347, 704) if self.wide else QRectF(20, 812, 960, 348)
             running = "mode" in s
+            if running:                                       # picture, sliders, and one row of buttons at the bottom
+                video = QRectF(20, 20, 944, 708) if self.wide else QRectF(20, 52, 960, 720)
+                panel = QRectF(980, 64, 500, 664) if self.wide else QRectF(20, 788, 960, 256)
             self.video(p, video, s, now, running)
             if not s:
                 self.text(p, "Starting the camera…", video.center().x(), video.center().y(), 20, GRAY, QFont.Medium, C)
@@ -507,6 +505,7 @@ def make_window(frame, states, keys):
                 self.header(p, s)
                 self.box(p, panel, 28, CARD)
                 (self.balance if s["mode"] == "BALANCE" else self.bounce)(p, panel.adjusted(28, 24, -28, -24), s)
+                self.dock(p, QRectF(20, 744, 1460, 96) if self.wide else QRectF(20, 1060, 960, 100), s)
                 if self.sheet:
                     self.settings(p, s, pw, ph)
             else:
@@ -518,31 +517,44 @@ def make_window(frame, states, keys):
                 self.setup(p, panel.adjusted(28, 24, -28, -24), s)
 
         def header(self, p, s):
-            bal = s["mode"] == "BALANCE"
-            items = (("n", "Balance", True), ("m", "Bounce", s["can_bounce"]))
+            """What it is doing now."""
             good = GRAY if s["paused"] else ORANGE if s["phase"].startswith(("looking", "waiting")) else GREEN
             word = "Paused" if s["paused"] else "Balancing" if s["phase"] == "middle" else s["phase"][:1].upper() + s["phase"][1:]
-            if self.wide:
-                self.segments(p, QRectF(1133, 20, 347, 46), items, 0 if bal else 1)
-                x, y, bx = 1138, 101, 1480
-            else:
-                self.segments(p, QRectF(350, 18, 300, 44), items, 0 if bal else 1)
-                x, y, bx = 28, 40, 980
+            x, y = (988, 42) if self.wide else (28, 28)
             p.setPen(Qt.NoPen); p.setBrush(good); p.drawEllipse(QPointF(x + 5, y), 5, 5)
-            self.text(p, word, x + 20, y, 16, WHITE, QFont.Medium)
-            for i, (key, name) in enumerate((("q", "power"), ("h", "settings"))):
-                r = QRectF(bx - 44 - 54 * i, y - 22, 44, 44)
-                self.box(p, r, 22, FILL2 if self.over(r) or self.down(r, key) else FILL)
-                self.icon(p, name, r.center().x(), r.center().y() + (1 if key == "q" else 0), 9.5, WHITE)
-                self.spots.append(dict(rect=r, kind="button", key=key))
+            self.text(p, word, x + 20, y, 17, WHITE, QFont.Medium)
 
-        def play(self, p, r, s, go, start):
-            if s["paused"]:
-                self.button(p, r, "Continue", " ", "primary", "play", 19)
-            elif go:
-                self.button(p, r, "Stop", "b", "danger", "stop", 19)
-            else:
-                self.button(p, r, start, "b", "go", "play", 19)
+        def dock(self, p, r, s):
+            """The dashboard: every main button in one row. The big one in the middle starts and stops."""
+            bal, gap = s["mode"] == "BALANCE", 12
+            side = (r.width() - 4 * gap) * 0.17
+            big = r.width() - 4 * gap - 4 * side
+            x = r.x()
+            for tile in (("n", "Balance", "balance", bal, True), ("m", "Bounce", "bounce", not bal, s["can_bounce"]), None,
+                         ("h", "Settings", "settings", False, True), ("q", "Quit", "power", False, True)):
+                q = QRectF(x, r.y(), side if tile else big, r.height())
+                x = q.right() + gap
+                if tile:
+                    self.tile(p, q, *tile)
+                elif s["paused"]:
+                    self.button(p, q, "Continue", " ", "primary", "play", 22)
+                elif bal:
+                    self.button(p, q, "Pause", " ", "plain", "pause", 22)
+                elif s["phase_id"] == "AIR" or s["armed"]:
+                    self.button(p, q, "Stop", "b", "danger", "stop", 22)
+                else:
+                    self.button(p, q, "Start", "b", "go", "play", 22)
+
+        def tile(self, p, r, key, name, icon, on, ok):
+            """A button of the dashboard: a picture with its name under it."""
+            u, press = self.ease("tile " + key, 1.0 if on else 0.0, 16.0), self.down(r, key)
+            self.moving |= press
+            q = r.adjusted(2, 1.5, -2, -1.5) if press else r
+            self.box(p, q, 22, self.mix(FILL if self.over(r) or press else CARD, BLUE, u))
+            ink = DIM if not ok else self.mix(GRAY, WHITE, max(u, 0.7 if self.over(r) else 0.0))
+            self.icon(p, icon, q.center().x(), q.y() + q.height() * 0.38, 13, ink)
+            self.text(p, name, q.center().x(), q.bottom() - q.height() * 0.21, 15, ink, QFont.Medium, C)
+            self.spots.append(dict(rect=QRectF(r), kind="button", key=key))
 
         def bounce(self, p, r, s):
             x, y, w = r.x(), r.y(), r.width()
@@ -556,7 +568,7 @@ def make_window(frame, states, keys):
                 self.text(p, real, x + w / 2, y + 16, 15, DIM, QFont.Normal, C)
             sy = y + 64
             self.slider(p, x, sy, w, "height", s["height"], lo, hi, 1.0, ORANGE)
-            for mm in (80, 150, 200, 250, 300, 350):    # a tap jumps there
+            for mm in (80, 120, 160, 200, 250, 300):    # a tap jumps there
                 tx = x + 54 + (mm - lo) / (hi - lo) * (w - 108)
                 q = QRectF(tx - 24, sy + 22, 48, 26)
                 self.text(p, mm, tx, sy + 35, 13, WHITE if self.over(q) or abs(v - mm) < 1 else DIM, QFont.Medium, C)
@@ -578,7 +590,6 @@ def make_window(frame, states, keys):
                 self.text(p, "Start again", xx, gy + 20, 17, WHITE, QFont.Medium)
                 self.text(p, "by itself after a run", xx, gy + 42, 14, DIM)
                 self.switch(p, x + w, gy + 31, "auto", s["auto"])
-            self.play(p, QRectF(x, r.bottom() - 60, w, 60), s, s["phase_id"] == "AIR" or s["armed"], "Start bouncing")
 
         def number(self, p, x, y, v, unit, size):
             """A big number with a small unit, right-aligned at x."""
@@ -617,13 +628,8 @@ def make_window(frame, states, keys):
                 self.text(p, name, xx, yy + 10, 16, DIM if off else GRAY, QFont.Medium)
                 self.text(p, fmt.format(v), xx + cw, yy + 10, 18, DIM if off else WHITE, QFont.DemiBold, R)
                 self.slider(p, xx, yy + 48, cw, key, now, lo, hi, step, BLUE, off=off)
-            q = QRectF(x, r.bottom() - 60, w, 60)
-            tip = "Click on the picture and the ball goes there"
-            self.text(p, tip, x + w / 2, q.y() - 22, 14, DIM, QFont.Normal, C)
-            if s["paused"]:
-                self.button(p, q, "Continue", " ", "primary", "play", 19)
-            else:
-                self.button(p, q, "Pause", " ", "plain", "pause", 19)
+            tip = top + 92 * len(rows) + 14 if self.wide else r.bottom() - 6
+            self.text(p, "Click on the picture and the ball goes there", x + w / 2, tip, 14, DIM, QFont.Normal, C)
 
         # ---------------- the picture ----------------
         def video(self, p, r, s, now, running):

@@ -8,13 +8,13 @@ A four-arm robot that balances a table-tennis ball on a clear plate, rolls it al
 
 | | Result |
 |---|---|
-| Longest run | **191 bounces in a row** |
+| Longest run | **500 bounces in a row**, at heights from 84 to 300 mm |
 | Asked for 200 mm bounces | median 200 mm (77 bounces) |
-| Asked for 350 mm bounces | median 347 mm (40 bounces) |
+| Asked for 300 mm bounces | median 302 mm (93 bounces) |
 | Starting | pops the ball off the plate and starts bouncing by itself |
 | Shapes | circle, square, triangle, star, figure 8 |
 
-The slider goes up to 350 mm: above that the plate cannot push hard enough to be reliable.
+The slider goes up to 300 mm: much above that the plate cannot push hard enough to be reliable.
 
 ## How it works
 
@@ -45,7 +45,7 @@ sudo apt install python3-opencv python3-pyqt5 python3-serial fonts-inter v4l-uti
 python3 buddy.py
 ```
 
-It starts with a guided calibration. After that, everything is a slider, a switch or a button: drag to any bounce height from 80 to 350 mm, or click on the picture and the ball rolls there.
+It starts with a guided calibration. After that, everything is a slider, a switch or a button: drag to any bounce height from 80 to 300 mm, or click on the picture and the ball rolls there.
 
 ![Calibration](docs/calibration.png)
 
@@ -95,6 +95,7 @@ Each step is a tag, so you can look at the project as it was.
 | `v13` | bounces above 200 mm: 126 in a row |
 | `v14` | one window, guided calibration at launch |
 | `v15` | new window with sliders, 80 to 350 mm, plate no longer sinks: 150 of 150 at 250 mm |
+| `v16` | main buttons in one row, up to 300 mm, remembers shape speed and size: 500 in a row |
 
 The versions were put into git afterwards from files and snapshots saved while building, with their original dates.
 
