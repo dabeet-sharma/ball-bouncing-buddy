@@ -26,13 +26,15 @@ from bounce_tools import TimedTeensy
 
 G = 9810.0                   # mm/s^2
 BASE_LIFT = 18.0             # mm above level: where the plate waits
-UP_MS, DOWN_MS = 80.0, 150.0 # the hit: up, and back down
+UP_MS, DOWN_MS = 80.0, 110.0 # the hit: up, and back down
 CAM_LATENCY = 0.025          # s from the picture being taken to having it here
-SEND_LATENCY = 0.004         # s from sending a command to the motors moving
+SEND_LATENCY = -0.004        # s, start of the hit (measured 24 Dec: contact came 8 ms after the fastest moment)
 PLATE_SPEED_MAX = 250.0      # mm/s at contact
 TILT_MAX = 4.0               # degrees, to steer the ball
-BOUNCINESS = 0.82            # speed out / speed in on a still plate (first guess, then measured)
-GRIP = 0.7                   # sideways speed that survives a bounce
+BOUNCINESS = 0.79            # speed out / speed in on a still plate (first guess, then measured)
+GRIP = 0.85                  # sideways speed that survives a bounce (measured)
+TILT_WORKS = 0.65            # part of the asked tilt that really acts on the ball (measured)
+LEAN_X, LEAN_Y = -0.010, -0.025   # the camera leans: mm sideways per mm of height (measured from 27 flights)
 STEER = 0.7                  # how much of the way back to the middle to aim for in one bounce
 
 
@@ -160,16 +162,19 @@ def landing(curve, z):
     return t0 + dt, x + vx * dt, y + vy * dt, math.sqrt(q), vx, vy
 
 
-def plan_hit(land, height, bounce):
-    """-> plate speed at contact, stroke, roll, pitch to send the ball 'height' mm up and back to the middle."""
+def plan_hit(land, height, bounce, level=(0.0, 0.0), extra=0.0):
+    """extra: plate speed added because earlier bounces came out too low (mm/s, learned).
+    level: how far the plate is off true level (roll, pitch in degrees), learned from earlier bounces.
+    -> plate speed at contact, stroke, roll, pitch to send the ball 'height' mm up and back to the middle."""
     _, x, y, v_in, vx, vy = land
     v_out = math.sqrt(2 * G * height)
-    v_plate = max(20.0, min(PLATE_SPEED_MAX, (v_out - bounce * v_in) / (1 + bounce)))
+    v_plate = max(20.0, min(PLATE_SPEED_MAX, (v_out - bounce * v_in) / (1 + bounce) + extra))
     stroke = 2 * v_plate * UP_MS * 1e-3 / math.pi
     t_up = 2 * (bounce * v_in + (1 + bounce) * v_plate) / G
     push = (1 + bounce) * (v_in + v_plate)
     lim = math.radians(TILT_MAX)
-    tilt = [(GRIP * v + STEER * p / t_up) / push for p, v in ((y, vy), (x, vx))]
+    tilt = [((GRIP * v + STEER * p / t_up) / push - math.radians(o)) / TILT_WORKS
+            for p, v, o in ((y, vy, level[0]), (x, vx, level[1]))]
     n = math.hypot(*tilt)
     k = min(1.0, lim / n) if n > 0 else 1.0
     return v_plate, stroke, math.degrees(tilt[0] * k), math.degrees(tilt[1] * k)
@@ -206,6 +211,8 @@ def run(t, cap, cfg, args, log):
     tilt, t_prev = [0.0, 0.0], time.time()
     hits, busy_until, contact, bounce, planned, count = 0, 0.0, None, BOUNCINESS, None, 0
     steady_since, note, msg = None, "", ""
+    level, dropped = list(cfg.get("bounce_level", (-0.39, -0.23))), 0.0
+    extra = float(cfg.get("bounce_extra", 0.0))
     while True:
         gray = B.grab_gray(cap)
         if gray is None:
@@ -214,6 +221,8 @@ def run(t, cap, cfg, args, log):
         t_img = now - CAM_LATENCY
         ball = eye.look(gray)
         z = ball[2] - rest if ball and rest else None
+        if z is not None:                                     # straighten out the camera's lean
+            ball = (ball[0] - LEAN_X * z, ball[1] - LEAN_Y * z, ball[2], ball[3])
         pose, note = (0.0, 0.0), ""
 
         if phase == "REST":                                   # balance it and learn its size at rest
@@ -248,8 +257,8 @@ def run(t, cap, cfg, args, log):
                         msg = f"LET GO!   (height {z / 10:.0f} cm)"
                 elif z < 60 or math.hypot(ball[0], ball[1]) > 70:
                     steady_since = None
-                if c and steady_since and c[2] < -250 and 0.6 * G < fly.pull(7) < 1.5 * G:
-                    phase, hits, contact, planned, note = "AIR", 0, None, None, "drop"
+                if c and steady_since and c[2] < -250 and z > 60 and 0.6 * G < fly.pull(7) < 1.5 * G:
+                    phase, hits, contact, planned, note, dropped = "AIR", 0, None, None, "drop", now
                     while len(fly.p) > 7:
                         fly.p.popleft()
 
@@ -267,11 +276,20 @@ def run(t, cap, cfg, args, log):
                           f"will rise to {top:.0f} mm")
                     if 0.5 < got < 1.0:
                         bounce += 0.4 * (got - bounce)
-                    note, planned = f"out {v0:.0f} e {got:.2f}", None
+                    want = math.sqrt(2 * G * args.height)
+                    if 20.0 < planned[0] < PLATE_SPEED_MAX:             # too low or too high? punch harder or softer
+                        extra = max(-60.0, min(90.0, extra + 0.25 * max(-150.0, min(150.0, want - v0)) / (1 + bounce)))
+                        cfg["bounce_extra"] = round(extra, 1)
+                    push = (1 + bounce) * (planned[1] + planned[0])     # and how did it steer?
+                    for k, (v_in, v_now, asked) in enumerate(((planned[3], c[6], planned[4]), (planned[2], c[4], planned[5]))):
+                        off = math.degrees((GRIP * v_in - v_now) / push) - TILT_WORKS * asked
+                        level[k] += 0.15 * (max(-1.5, min(1.5, off)) - level[k])
+                    cfg["bounce_level"] = [round(v, 3) for v in level]
+                    note, planned = f"out {v0:.0f} e {got:.2f} level {level[0]:+.2f} {level[1]:+.2f}", None
                 land = landing(c, 0.0)
                 more = args.hits == 0 or hits < args.hits
                 if land and more and now > busy_until:
-                    v_plate, stroke, roll, pitch = plan_hit(land, args.height, bounce)
+                    v_plate, stroke, roll, pitch = plan_hit(land, args.height, bounce, level, extra)
                     land = landing(c, stroke / 2) or land     # contact happens halfway up the stroke
                     go = land[0] - UP_MS / 2000.0 - SEND_LATENCY
                     pose = (roll, pitch)
@@ -283,11 +301,15 @@ def run(t, cap, cfg, args, log):
                         t.timed(DOWN_MS, 0, 0, BASE_LIFT)
                         busy_until = go + (UP_MS + DOWN_MS) / 1000.0 + 0.01
                         hits += 1; count += 1
-                        contact, planned = land[0], (v_plate, land[3])
+                        contact, planned = land[0], (v_plate, land[3], land[4], land[5], roll, pitch)
                         fly.clear()                           # after contact it is a new flight
                         note = f"hit x {land[1]:.0f} y {land[2]:.0f} vin {land[3]:.0f} vplate {v_plate:.0f}"
                         print(f"HIT {hits}: landing at x {land[1]:+.0f} y {land[2]:+.0f} mm, plate {v_plate:.0f} mm/s, "
                               f"tilt back {roll:+.1f} right {pitch:+.1f}")
+            if hits == 0 and now - dropped > 0.45:            # that wasn't a drop, you just moved it
+                phase, steady_since, note = "HAND", None, "not a drop"
+                fly.clear()
+                continue
             newest = fly.p[-1][0] if fly.p else (contact or now)
             if now - max(newest, contact or 0.0) > 0.6 or (ball and len(fly.p) > 8 and now > busy_until + 0.4 and z < 12
                                                           and (args.hits and hits >= args.hits)):
@@ -354,6 +376,7 @@ def main():
         pass
     finally:
         log.close()
+        B.save_cfg(cfg)                      # remembers the learned level
         t.cmd("X"); time.sleep(0.05)
         B.finish(t, cap, cfg)
 
