@@ -93,7 +93,8 @@ def make_window(frame, states, keys):
     """Builds the window. Qt is only loaded here, so the engine never needs it."""
     import cv2
     from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
-    from PyQt5.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
+    from PyQt5.QtGui import (QBrush, QColor, QConicalGradient, QFont, QFontDatabase, QFontMetricsF, QImage, QLinearGradient, QPainter,
+                             QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient)
     from PyQt5.QtWidgets import QApplication, QWidget
 
     def rgb(h, a=1.0):
@@ -101,11 +102,13 @@ def make_window(frame, states, keys):
         c.setAlphaF(a)
         return c
 
-    BACK, CARD, FILL, FILL2 = rgb("#000000"), rgb("#1C1C1E"), rgb("#2C2C2E"), rgb("#3A3A3C")
-    WHITE, GRAY, DIM, HAIR = rgb("#FFFFFF"), rgb("#A1A1A8"), rgb("#6E6E75"), rgb("#FFFFFF", 0.10)
-    BLUE, GREEN, ORANGE, RED = rgb("#0A84FF"), rgb("#30D158"), rgb("#FF9F0A"), rgb("#FF453A")
-    CYAN, VIOLET = rgb("#64D2FF"), rgb("#BF5AF2")
-    GLASS = rgb("#141416", 0.66)
+    # deep ink blue, and one pair of colours for each mode: sea green to blue for balancing, orange to pink for bouncing
+    BACK, CARD, FILL, FILL2 = rgb("#090D14"), rgb("#131A25"), rgb("#1D2634"), rgb("#2B3647")
+    WHITE, GRAY, DIM, HAIR = rgb("#F4F7FA"), rgb("#A3B1C2"), rgb("#74859A"), rgb("#FFFFFF", 0.08)
+    MINT, SKY, AMBER, PINK = rgb("#5DF2C2"), rgb("#2FB9F2"), rgb("#FFB457"), rgb("#FF5C86")
+    GREEN, ORANGE, RED, STOP = rgb("#5DF2C2"), rgb("#FFC658"), rgb("#FF6B7D"), rgb("#E63B57")
+    CYAN, VIOLET, INK = rgb("#8AD8FF"), rgb("#C3A6FF"), rgb("#07131B")
+    GLASS = rgb("#0B111B", 0.70)
     have = set(QFontDatabase().families())
     FAMILY = next((f for f in ("Inter", "Piboto", "DejaVu Sans") if f in have), "Sans Serif")
     L, C, R = Qt.AlignLeft, Qt.AlignHCenter, Qt.AlignRight
@@ -134,8 +137,9 @@ def make_window(frame, states, keys):
             self.sheet, self.moving, self.painted = False, False, time.time()
             self.trail, self.heights, self.hit_at, self.hits = deque(maxlen=60), deque(maxlen=160), 0.0, 0
             self.asked_quit, self.fps_n, self.fps_t, self.screen_fps = 0.0, 0, time.time(), 0.0
-            self.tint = np.array([[[19 + 0.86 * g, 15 + 0.82 * g, 14 + 0.80 * g]] for g in range(256)], np.uint8)     # a cool grey (BGR)
+            self.tint = np.array([[[24 + 0.90 * g, 15 + 0.83 * g, 10 + 0.74 * g]] for g in range(256)], np.uint8)     # moonlight blue (BGR)
             self.scaled, self.corner = None, []
+            self.hot, self.wall, self.dt = (MINT, SKY), None, 0.02      # the two colours of this mode; the background
             self.fonts = {}
             self.poll = QTimer(self); self.poll.timeout.connect(self.listen)
             self.again = QTimer(self); self.again.timeout.connect(self.repeat)
@@ -348,6 +352,41 @@ def make_window(frame, states, keys):
             p.setPen(Qt.NoPen); p.setBrush(color)
             p.drawRoundedRect(r, radius, radius)
 
+        def card(self, p, r, radius=28):
+            """A panel: a little lighter at the top, with a fine edge."""
+            g = QLinearGradient(r.topLeft(), r.bottomLeft())
+            g.setColorAt(0, rgb("#18212E")); g.setColorAt(1, CARD)
+            p.setPen(QPen(HAIR, 1.2)); p.setBrush(g)
+            p.drawRoundedRect(r, radius, radius)
+
+        def glow(self, r, a=1.0):
+            """The two colours of this mode, from left to right."""
+            g = QLinearGradient(r.topLeft(), r.bottomRight() if r.height() > 20 else r.topRight())
+            for at, c in zip((0, 1), self.hot):
+                c = QColor(c); c.setAlphaF(a); g.setColorAt(at, c)
+            return g
+
+        def chosen(self, p, r, radius, u):
+            """The mark of the thing that is on: tinted glass with a bright edge. u: 0..1"""
+            if u > 0.01:
+                p.setPen(QPen(QBrush(self.glow(r, 0.95 * u)), 1.8)); p.setBrush(self.glow(r, 0.20 * u))
+                p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius, radius)
+
+        def backdrop(self, p, bounce):
+            """Dark ink with a soft light in the colour of the mode. Drawn once, then reused."""
+            key = (self.width(), self.height(), bounce)
+            if self.wall is None or self.wall[0] != key:
+                w, h = key[:2]
+                m = QPixmap(w, h); m.fill(BACK); q = QPainter(m)
+                for x, y, c, a in ((0.08, 1.0, AMBER if bounce else MINT, 0.20), (0.95, 0.95, PINK if bounce else SKY, 0.20), (0.5, 0.0, PINK if bounce else SKY, 0.09)):
+                    g = QRadialGradient(QPointF(x * w, y * h), 0.62 * max(w, h))
+                    for at, part in ((0, 1.0), (0.45, 0.35), (1, 0.0)):
+                        g.setColorAt(at, rgb(c.name(), a * part))
+                    q.fillRect(m.rect(), g)
+                q.end()
+                self.wall, self.scaled = (key, m), None              # the round corners of the picture show it too
+            p.drawPixmap(0, 0, self.wall[1])
+
         def ease(self, name, goal, speed=14.0):
             """A number that follows its goal smoothly."""
             v = self.eased.get(name, goal)
@@ -372,14 +411,17 @@ def make_window(frame, states, keys):
 
         def button(self, p, r, label, key=None, style="plain", icon=None, size=17, repeat=False, **more):
             """style: primary, go, danger, plain, quiet"""
-            col = {"primary": BLUE, "go": GREEN, "danger": RED, "plain": FILL2, "quiet": rgb("#2C2C2E", 0.0)}[style]
+            col = {"primary": self.hot[0], "go": self.hot[0], "danger": STOP, "plain": FILL2, "quiet": rgb("#1D2634", 0.0)}[style]
             hot, press = self.over(r), self.down(r, key)
             if press:
                 self.moving = True
             col = self.mix(col, WHITE if style != "quiet" else FILL2, (0.10 if style != "quiet" else 1.0) if hot else 0.0)
             q = r.adjusted(2, 1.5, -2, -1.5) if press else r
-            self.box(p, q, min(q.height() / 2, 18), self.mix(col, BACK, 0.18 if press else 0.0))
-            ink = rgb("#00230B") if style == "go" else GRAY if style == "quiet" and not hot else WHITE
+            fill = self.mix(col, BACK, 0.18 if press else 0.0)
+            if style in ("primary", "go"):
+                fill = self.glow(q, 0.80 if press else 1.0 if hot else 0.94)
+            self.box(p, q, min(q.height() / 2, 22), fill)
+            ink = INK if style in ("primary", "go") else GRAY if style == "quiet" and not hot else WHITE
             weight = QFont.DemiBold if style in ("primary", "go", "danger") else QFont.Medium
             c = q.center()
             w = self.wide_of(label, size, weight) if label else 0
@@ -424,7 +466,7 @@ def make_window(frame, states, keys):
                     p.drawLine(QPointF(0, -0.75 * r), QPointF(0, 0.75 * r))
             p.restore()
 
-        def slider(self, p, x, y, w, name, real_now, lo, hi, step=1.0, color=BLUE, back=None, real=None, off=False):
+        def slider(self, p, x, y, w, name, real_now, lo, hi, step=1.0, back=None, real=None, off=False):
             """A track with a round knob and - / + at the ends. y: middle. back / real: value -> place on the track and back."""
             back, real = back or (lambda v: v), real or (lambda v: v)
             now = max(lo, min(hi, back(self.value(name, real_now))))
@@ -436,16 +478,18 @@ def make_window(frame, states, keys):
             common = dict(name=name, lo=lo, hi=hi, step=step, now=now, back=back, real=real)
             for sx, ic, by in ((x + 16, "minus", -1), (x + w - 16, "plus", 1)):
                 r = QRectF(sx - 16, y - 16, 32, 32)
-                self.box(p, r, 16, rgb("#56565A") if self.over(r) and not off else FILL2 if not off else FILL)
+                self.box(p, r, 16, rgb("#40506A") if self.over(r) and not off else FILL2 if not off else FILL)
                 self.icon(p, ic, sx, y, 8, DIM if off else WHITE)
                 if not off:
                     self.spots.append(dict(rect=r.adjusted(-5, -7, 5, 7), kind="step", by=by, repeat=True, **common))
             self.box(p, QRectF(x0, y - 3, x1 - x0, 6), 3, FILL2)
             zero = x0 + (0 - lo) / (hi - lo) * (x1 - x0) if lo < 0 < hi else x0
-            self.box(p, QRectF(min(zero, kx), y - 3, max(1.0, abs(kx - zero)), 6), 3, DIM if off else color)
+            self.box(p, QRectF(min(zero, kx), y - 3, max(1.0, abs(kx - zero)), 6), 3, DIM if off else self.glow(QRectF(x0, y - 3, x1 - x0, 6)))
             r = 14 + 2.0 * self.ease("knob " + name, 1.0 if held else 0.0)
             p.setPen(Qt.NoPen); p.setBrush(rgb("#000000", 0.35)); p.drawEllipse(QPointF(kx, y + 2), r + 1, r + 1)
-            p.setBrush(GRAY if off else WHITE); p.drawEllipse(QPointF(kx, y), r, r)
+            p.setBrush(DIM if off else WHITE); p.drawEllipse(QPointF(kx, y), r, r)
+            if not off:                                           # a dot in the colour of the track
+                p.setBrush(self.mix(*self.hot, shown)); p.drawEllipse(QPointF(kx, y), 5, 5)
             if not off:
                 self.spots.append(dict(rect=QRectF(x0 - 14, y - 22, x1 - x0 + 28, 44), kind="slider", x0=x0, x1=x1, pos=pos, **common))
             return real(now)
@@ -454,17 +498,37 @@ def make_window(frame, states, keys):
             """x: right end, y: middle"""
             on = bool(self.value(name, on))
             u, r = self.ease("switch " + name, 1.0 if on else 0.0, 18.0), QRectF(x - 52, y - 16, 52, 32)
-            self.box(p, r, 16, self.mix(FILL2, GREEN, u))
+            self.box(p, r, 16, FILL2)
+            self.box(p, r, 16, self.glow(r, u))
             p.setPen(Qt.NoPen); p.setBrush(WHITE); p.drawEllipse(QPointF(x - 36 + 20 * u, y), 13.5, 13.5)
             self.spots.append(dict(rect=r.adjusted(-6, -6, 6, 6), kind="button", key=None, set=(name, not on), name=name))
 
-        def pill(self, p, x, y, s, size=17, color=WHITE, dot=None):
+        def pill(self, p, x, y, s, size=17, color=WHITE):
             """One short line on glass, centred on x."""
-            w = self.wide_of(s, size, QFont.DemiBold) + 40 + (18 if dot else 0)
-            self.box(p, QRectF(x - w / 2, y - 21, w, 42), 21, rgb("#141416", 0.80))
-            if dot:
-                p.setPen(Qt.NoPen); p.setBrush(dot); p.drawEllipse(QPointF(x - w / 2 + 24, y), 5, 5)
-            self.text(p, s, x + (9 if dot else 0), y, size, color, QFont.DemiBold, C)
+            w = self.wide_of(s, size, QFont.DemiBold) + 40
+            self.box(p, QRectF(x - w / 2, y - 21, w, 42), 21, rgb("#0B111B", 0.82))
+            self.text(p, s, x, y, size, color, QFont.DemiBold, C)
+
+        def split(self, s, size, weight, w):
+            """The text in lines that are at most w wide."""
+            lines = [""]
+            for word in s.split():
+                longer = (lines[-1] + " " + word).strip()
+                if lines[-1] and self.wide_of(longer, size, weight) > w:
+                    lines.append(word)
+                else:
+                    lines[-1] = longer
+            return lines
+
+        def warning(self, p, x, y, s, room):
+            """Something you should know, on as many lines as it needs. y: top. -> height"""
+            lines = self.split(s, 15, QFont.DemiBold, room - 62)
+            w, h = max(self.wide_of(t, 15, QFont.DemiBold) for t in lines) + 58, 22 * len(lines) + 20
+            self.box(p, QRectF(x - w / 2, y, w, h), 20, rgb("#0B111B", 0.88))
+            p.setPen(Qt.NoPen); p.setBrush(ORANGE); p.drawEllipse(QPointF(x - w / 2 + 22, y + h / 2), 5, 5)
+            for i, t in enumerate(lines):
+                self.text(p, t, x - w / 2 + 38, y + 21 + 22 * i, 15, WHITE, QFont.DemiBold)
+            return h
 
         # ---------------- the page ----------------
         def paintEvent(self, _):
@@ -474,7 +538,7 @@ def make_window(frame, states, keys):
             if now - self.fps_t > 1:
                 self.screen_fps, self.fps_n, self.fps_t = self.fps_n / (now - self.fps_t), 0, now
             p = QPainter(self)
-            p.fillRect(self.rect(), BACK)
+            self.backdrop(p, self.s.get("mode") == "BOUNCE")
             try:
                 self.page(p, now)
             except Exception as e:                            # a drawing mistake must never stop the machine
@@ -494,6 +558,8 @@ def make_window(frame, states, keys):
             video = QRectF(20, 20, 1093, 820) if self.wide else QRectF(20, 76, 960, 720)
             panel = QRectF(1133, 136, 347, 704) if self.wide else QRectF(20, 812, 960, 348)
             running = "mode" in s
+            u = self.ease("mode", 1.0 if s.get("mode") == "BOUNCE" else 0.0, 7.0)
+            self.hot = self.mix(MINT, AMBER, u), self.mix(SKY, PINK, u)
             if running:                                       # picture, sliders, and one row of buttons at the bottom
                 video = QRectF(20, 20, 944, 708) if self.wide else QRectF(20, 52, 960, 720)
                 panel = QRectF(980, 64, 500, 664) if self.wide else QRectF(20, 788, 960, 256)
@@ -503,7 +569,7 @@ def make_window(frame, states, keys):
                 return
             if running:
                 self.header(p, s)
-                self.box(p, panel, 28, CARD)
+                self.card(p, panel)
                 (self.balance if s["mode"] == "BALANCE" else self.bounce)(p, panel.adjusted(28, 24, -28, -24), s)
                 self.dock(p, QRectF(20, 744, 1460, 96) if self.wide else QRectF(20, 1060, 960, 100), s)
                 if self.sheet:
@@ -513,7 +579,7 @@ def make_window(frame, states, keys):
                     panel = QRectF(1133, 20, 347, 820)
                 else:
                     self.text(p, "Ball Bouncing Buddy", 500, 42, 20, WHITE, QFont.DemiBold, C)
-                self.box(p, panel, 28, CARD)
+                self.card(p, panel)
                 self.setup(p, panel.adjusted(28, 24, -28, -24), s)
 
         def header(self, p, s):
@@ -550,8 +616,11 @@ def make_window(frame, states, keys):
             u, press = self.ease("tile " + key, 1.0 if on else 0.0, 16.0), self.down(r, key)
             self.moving |= press
             q = r.adjusted(2, 1.5, -2, -1.5) if press else r
-            self.box(p, q, 22, self.mix(FILL if self.over(r) or press else CARD, BLUE, u))
-            ink = DIM if not ok else self.mix(GRAY, WHITE, max(u, 0.7 if self.over(r) else 0.0))
+            self.card(p, q, 22)
+            if self.over(r) or press:
+                self.box(p, q, 22, HAIR)
+            self.chosen(p, q, 22, u)
+            ink = DIM if not ok else self.mix(self.mix(GRAY, WHITE, 0.7 if self.over(r) else 0.0), self.hot[0], u)
             self.icon(p, icon, q.center().x(), q.y() + q.height() * 0.38, 13, ink)
             self.text(p, name, q.center().x(), q.bottom() - q.height() * 0.21, 15, ink, QFont.Medium, C)
             self.spots.append(dict(rect=QRectF(r), kind="button", key=key))
@@ -567,7 +636,7 @@ def make_window(frame, states, keys):
             if not self.wide:
                 self.text(p, real, x + w / 2, y + 16, 15, DIM, QFont.Normal, C)
             sy = y + 64
-            self.slider(p, x, sy, w, "height", s["height"], lo, hi, 1.0, ORANGE)
+            self.slider(p, x, sy, w, "height", s["height"], lo, hi, 1.0)
             for mm in (80, 120, 160, 200, 250, 300):    # a tap jumps there
                 tx = x + 54 + (mm - lo) / (hi - lo) * (w - 108)
                 q = QRectF(tx - 24, sy + 22, 48, 26)
@@ -580,7 +649,7 @@ def make_window(frame, states, keys):
             self.text(p, "Stop after", x, gy + 10, 17, GRAY, QFont.Medium)
             self.text(p, f"{g} hits" if g > 1 else "1 hit" if g else "Never", x + gw, gy + 10, 20, WHITE, QFont.DemiBold, R)
             place = lambda n: float(min(range(len(GOALS)), key=lambda i: abs((GOALS[i] or 1e6) - (n or 1e6))))
-            self.slider(p, x, gy + 48, gw, "goal", s["goal"], 0, len(GOALS) - 1, 1.0, BLUE, place, lambda i: GOALS[int(round(i))])
+            self.slider(p, x, gy + 48, gw, "goal", s["goal"], 0, len(GOALS) - 1, 1.0, place, lambda i: GOALS[int(round(i))])
             if self.wide:
                 self.text(p, "Start again by itself", x, gy + 118, 17, WHITE, QFont.Medium)
                 self.switch(p, x + w, gy + 118, "auto", s["auto"])
@@ -605,8 +674,9 @@ def make_window(frame, states, keys):
                 q = QRectF(x + (i % cols) * (tw + 12), y + (i // cols) * (tall + 12), tw, tall)
                 on = s["shape"] == key and not s["spot"]
                 u = self.ease("shape " + key, 1.0 if on else 0.0, 16.0)
-                self.box(p, q, 18, self.mix(FILL2 if self.over(q) else FILL, BLUE, u))
-                ink, c = self.mix(GRAY, WHITE, max(u, 0.6 if self.over(q) else 0.0)), QPointF(q.center().x(), q.y() + tall * 0.40)
+                self.box(p, q, 18, FILL2 if self.over(q) else FILL)
+                self.chosen(p, q, 18, u)
+                ink, c = self.mix(self.mix(GRAY, WHITE, 0.6 if self.over(q) else 0.0), self.hot[0], u), QPointF(q.center().x(), q.y() + tall * 0.40)
                 p.setBrush(Qt.NoBrush); p.setPen(QPen(ink, 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
                 if key == "0":
                     p.setBrush(ink); p.drawEllipse(c, 5, 5); p.setBrush(Qt.NoBrush)
@@ -627,14 +697,14 @@ def make_window(frame, states, keys):
                 v = self.value(key, now)
                 self.text(p, name, xx, yy + 10, 16, DIM if off else GRAY, QFont.Medium)
                 self.text(p, fmt.format(v), xx + cw, yy + 10, 18, DIM if off else WHITE, QFont.DemiBold, R)
-                self.slider(p, xx, yy + 48, cw, key, now, lo, hi, step, BLUE, off=off)
+                self.slider(p, xx, yy + 48, cw, key, now, lo, hi, step, off=off)
             tip = top + 92 * len(rows) + 14 if self.wide else r.bottom() - 6
             self.text(p, "Click on the picture and the ball goes there", x + w / 2, tip, 14, DIM, QFont.Normal, C)
 
         # ---------------- the picture ----------------
         def video(self, p, r, s, now, running):
             if self.picture is None:
-                self.box(p, r, 28, CARD)
+                self.card(p, r)
                 return
             p.save()
             self.photo(p, r)
@@ -661,7 +731,7 @@ def make_window(frame, states, keys):
                 c, path, rad = QPainter(m), QPainterPath(), 28 * self.k
                 c.setRenderHint(QPainter.Antialiasing)
                 path.addRect(QRectF(0, 0, w, h)); path.addRoundedRect(QRectF(0, 0, w, h), rad, rad)
-                c.fillPath(path, BACK); c.end()
+                c.setBrushOrigin(-x, -y); c.fillPath(path, QBrush(self.wall[1])); c.end()
                 n = int(rad) + 2
                 self.corner = [(a, b, m.copy(a, b, n, n)) for a in (0, w - n) for b in (0, h - n)]
             if self.scaled[1] is not self.picture:
@@ -686,7 +756,7 @@ def make_window(frame, states, keys):
             e = min(d, key=d.get)
             a, b = {"l": (r.left(), r.left() + t), "r": (r.right(), r.right() - t), "t": (r.top(), r.top() + t), "b": (r.bottom(), r.bottom() - t)}[e]
             g = QLinearGradient(QPointF(a, 0), QPointF(b, 0)) if e in "lr" else QLinearGradient(QPointF(0, a), QPointF(0, b))
-            g.setColorAt(0, rgb("#0A84FF", 0.85)); g.setColorAt(1, rgb("#0A84FF", 0.0))
+            g.setColorAt(0, rgb("#2FB9F2", 0.85)); g.setColorAt(1, rgb("#2FB9F2", 0.0))
             p.fillRect(r, g)
 
         def science(self, p, r, s, now):
@@ -705,21 +775,23 @@ def make_window(frame, states, keys):
             opp = {"top": "bottom", "bottom": "top", "left": "right", "right": "left"}
             f, e = s["edges"]
             for edge, name in ((f, "Front · M1"), (opp[f], "Back · M3"), (e, "Right · M4"), (opp[e], "Left · M2")):
+                if edge == "top" and s.get("notice"):
+                    continue                                      # the warning is there now
                 x, y, al = at[edge]
                 self.text(p, name, x, y, 13, rgb("#FFFFFF", 0.62), QFont.Medium, al)
             dots = s.get("dots") or []                            # the last landings
             p.setPen(Qt.NoPen)
             for i, d in enumerate(dots):
-                p.setBrush(rgb("#BF5AF2", 0.25 + 0.7 * (i + 1) / len(dots))); p.drawEllipse(pt(d), 4, 4)
+                p.setBrush(rgb("#C3A6FF", 0.25 + 0.7 * (i + 1) / len(dots))); p.drawEllipse(pt(d), 4, 4)
             if s.get("path"):                                     # the shape it should follow
-                p.setBrush(Qt.NoBrush); p.setPen(QPen(rgb("#BF5AF2", 0.75), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush); p.setPen(QPen(rgb("#C3A6FF", 0.75), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
                 p.drawPolygon(QPolygonF([pt(q) for q in s["path"]]))
             while self.trail and now - self.trail[0][2] > 1.5:
                 self.trail.popleft()
             t = list(self.trail)
             for i in range(1, len(t)):
                 a = i / len(t)
-                p.setPen(QPen(rgb("#64D2FF", 0.9 * a), 1 + 2.5 * a, Qt.SolidLine, Qt.RoundCap)); p.drawLine(pt(t[i - 1]), pt(t[i]))
+                p.setPen(QPen(rgb("#8AD8FF", 0.9 * a), 1 + 2.5 * a, Qt.SolidLine, Qt.RoundCap)); p.drawLine(pt(t[i - 1]), pt(t[i]))
             p.setBrush(Qt.NoBrush)
             if s.get("target"):
                 q = pt(s["target"])
@@ -771,7 +843,7 @@ def make_window(frame, states, keys):
                 top = max(150.0, s["height"] * 1.35)
                 fx = lambda t: q.right() - 14 - (now - t) / 4.0 * (q.width() - 62)
                 fy = lambda z: q.bottom() - 14 - max(0.0, min(top, z)) / top * (q.height() - 30)
-                for z, col in ((0, DIM), (s["height"], ORANGE)):
+                for z, col in ((0, DIM), (s["height"], AMBER)):
                     p.setPen(QPen(col, 1, Qt.SolidLine if z == 0 else Qt.DashLine)); p.drawLine(QPointF(q.x() + 46, fy(z)), QPointF(q.right() - 14, fy(z)))
                     self.text(p, f"{z:.0f}", q.x() + 39, fy(z), 12, col, QFont.Medium, R)
                 line = QPainterPath(); pen_up = True
@@ -799,10 +871,10 @@ def make_window(frame, states, keys):
             c, rad = QPointF(r.right() - 86, r.y() + 86), 56
             p.setPen(Qt.NoPen); p.setBrush(GLASS); p.drawEllipse(c, rad + 12, rad + 12)
             if s["mode"] == "BOUNCE":
-                part, col = (min(1.0, s["hits"] / s["goal"]) if s["goal"] else min(1.0, s["hits"] / max(1, s["best"]))), ORANGE
+                part, col = (min(1.0, s["hits"] / s["goal"]) if s["goal"] else min(1.0, s["hits"] / max(1, s["best"]))), AMBER
                 size = 46 if s["hits"] < 100 else 38 if s["hits"] < 1000 else 28
                 glow = max(0.0, 1 - (now - self.hit_at) / 0.35)
-                big, ink = str(s["hits"]), self.mix(WHITE, ORANGE, glow)
+                big, ink = str(s["hits"]), self.mix(WHITE, AMBER, glow)
                 small = f"of {s['goal']}" if s["goal"] else f"best {s['best']}"
                 if s["goal"]:
                     self.text(p, f"Best {s['best']}", c.x(), c.y() + rad + 28, 14, rgb("#FFFFFF", 0.7), QFont.Medium, C)
@@ -814,19 +886,24 @@ def make_window(frame, states, keys):
             p.setPen(QPen(rgb(col.name(), 0.22), 9)); p.drawEllipse(c, rad, rad)
             part = self.ease("ring", part, 10.0)
             if part > 0.004:
-                p.setPen(QPen(col, 9, Qt.SolidLine, Qt.RoundCap))
+                ring = QBrush(col)
+                if col != ORANGE:                                 # from one colour to the other, along the ring
+                    g = QConicalGradient(c, 90)
+                    for at, k in ((0, 0), (0.02, 0), (0.03, 1), (0.94, 0), (1, 0)):
+                        g.setColorAt(at, self.hot[k])
+                    ring = QBrush(g)
+                p.setPen(QPen(ring, 9, Qt.SolidLine, Qt.RoundCap))
                 p.drawArc(QRectF(c.x() - rad, c.y() - rad, 2 * rad, 2 * rad), 90 * 16, int(-360 * 16 * part))
             self.text(p, big, c.x(), c.y() - 6, size, ink, QFont.Bold, C)
             self.text(p, small, c.x(), c.y() + 25, 14, GRAY, QFont.Medium, C)
 
         def messages(self, p, r, s, now):
             x, y, rep = r.center().x(), r.y() + 62, s.get("report")
-            if s.get("notice"):
-                self.pill(p, x, y, s["notice"], 15, WHITE, ORANGE)
-                y += 54
+            if s.get("notice"):                                   # between the boxes in the corners
+                y += self.warning(p, x, r.y() + 18, s["notice"], r.width() - 420) - 12
             if rep and rep["hits"] > 2 and s["phase_id"] == "READY":
                 q = QRectF(x - 170, y - 20, 340, 128)
-                self.box(p, q, 26, rgb("#141416", 0.86))
+                self.box(p, q, 26, rgb("#0B111B", 0.88))
                 self.text(p, "New record!" if rep["record"] else "Nice run" if rep["hits"] >= 10 else "Good try", x, q.y() + 26, 16,
                           ORANGE if rep["record"] else GRAY, QFont.DemiBold, C)
                 self.text(p, f"{rep['hits']} hits", x, q.y() + 62, 38, WHITE, QFont.Bold, C)
@@ -845,7 +922,7 @@ def make_window(frame, states, keys):
                 n, total, title = step
                 for i in range(total):
                     q = QRectF(cx - (total * 34 - 6) / 2 + 34 * i, y - 2, 28, 5)
-                    self.box(p, q, 2.5, BLUE if i < n else FILL2)
+                    self.box(p, q, 2.5, self.glow(q) if i < n else FILL2)
                 self.text(p, f"Step {n} of {total}  ·  {title[:1].upper() + title[1:]}", cx, y + 24, 14, GRAY, QFont.Medium, C)
                 y += 46
             size = 26 if self.wide else 32
@@ -861,49 +938,48 @@ def make_window(frame, states, keys):
                     p.setPen(Qt.NoPen); p.setBrush(FILL2); p.drawEllipse(QPointF(cx - w / 2 + 11, y - 8), 12, 12)
                     self.text(p, i + 1, cx - w / 2 + 11, y - 8, 14, WHITE, QFont.DemiBold, C)
                     self.text(p, t, cx - w / 2 + 38, y - 8, 18, WHITE)
-            items = [b for b in s.get("bar") or [] if b[0] != "jog"]
-            jog = any(b[0] == "jog" for b in s.get("bar") or [])
-            if jog:                                               # hold to move the arms
+            items = [b for b in s.get("bar") or [] if not b[0].startswith("jog")]
+            jog = next((b[0] for b in s.get("bar") or [] if b[0].startswith("jog")), None)
+            if jog:                                               # hold to move the arms ("jog off": they move by themselves)
+                on = jog == "jog"
                 yy = r.bottom() - (250 if self.wide else 104)
                 for key, ic, xx in ((DOWN, "down", cx - 118), (UP, "up", cx + 118)):
                     q = QRectF(xx - 34, yy - 34, 68, 68)
-                    self.box(p, q, 34, self.mix(FILL2, WHITE, 0.25 if self.down(q, key) else 0.08 if self.over(q) else 0.0))
-                    self.icon(p, ic, xx, yy, 15, WHITE)
-                    self.spots.append(dict(rect=q, kind="button", key=key, repeat=True))
+                    self.box(p, q, 34, FILL if not on else self.mix(FILL2, WHITE, 0.25 if self.down(q, key) else 0.08 if self.over(q) else 0.0))
+                    self.icon(p, ic, xx, yy, 15, WHITE if on else DIM)
+                    if on:
+                        self.spots.append(dict(rect=q, kind="button", key=key, repeat=True))
                 num = "".join(ch for ch in s.get("reading", "") if ch in "+-.0123456789°")
-                self.text(p, num, cx, yy - 6, 34, WHITE, QFont.DemiBold, C)
+                self.text(p, num or "–", cx, yy - 6, 34, WHITE, QFont.DemiBold, C)
                 self.text(p, "crank angle", cx, yy + 22, 13, DIM, QFont.Medium, C)
             if self.wide:
                 yy = r.bottom()
                 for style, key, label in reversed(items):
-                    h = 40 if style == "quiet" else 56
-                    self.button(p, QRectF(r.x(), yy - h, r.width(), h), label, key, style, None, 17)
+                    h = 40 if style == "quiet" or label == "Quit" else 56
+                    if style != "none":
+                        self.button(p, QRectF(r.x(), yy - h, r.width(), h), label, key, style, None, 17)
                     yy -= h + 10
             elif items:
-                ws = [max({"quiet": 100}.get(style, 220), self.wide_of(label, 17, QFont.DemiBold) + 56) for style, _, label in items]
+                ws = [max(100 if style == "quiet" or label == "Quit" else 220, self.wide_of(label, 17, QFont.DemiBold) + 56) for style, _, label in items]
                 x = cx - (sum(ws) + 12 * (len(ws) - 1)) / 2
                 for (style, key, label), w in zip(items, ws):
-                    self.button(p, QRectF(x, r.bottom() - 54, w, 54), label, key, style, None, 17)
+                    if style != "none":                       # none: an empty place, so nothing else moves
+                        self.button(p, QRectF(x, r.bottom() - 54, w, 54), label, key, style, None, 17)
                     x += w + 12
 
         def wrap(self, p, s, x, y, w, size, color, weight=QFont.Normal):
             """Centred text on as many lines as it needs. -> y of the last line's bottom"""
-            line = ""
-            for word in s.split():
-                if line and self.wide_of(line + " " + word, size, weight) > w:
-                    self.text(p, line, x, y, size, color, weight, C)
-                    y, line = y + 1.3 * size, word
-                else:
-                    line = (line + " " + word).strip()
-            self.text(p, line, x, y, size, color, weight, C)
+            for i, line in enumerate(self.split(s, size, weight, w)):
+                y += 1.3 * size if i else 0
+                self.text(p, line, x, y, size, color, weight, C)
             return y + 0.6 * size
 
         # ---------------- settings ----------------
         def settings(self, p, s, pw, ph):
             p.fillRect(QRectF(-4000, -4000, 9000, 9000), rgb("#000000", 0.55))
-            r = QRectF(pw / 2 - 330, ph / 2 - 348, 660, 696)
+            r = QRectF(pw / 2 - 330, ph / 2 - 334, 660, 668)
             self.spots = [dict(rect=r, kind="wall")]              # nothing behind it can be clicked; a click outside closes it
-            self.box(p, r, 30, CARD)
+            self.card(p, r, 30)
             x, w = r.x() + 28, r.width() - 56
             self.text(p, "Settings", r.center().x(), r.y() + 36, 20, WHITE, QFont.DemiBold, C)
             self.button(p, QRectF(r.right() - 104, r.y() + 16, 84, 40), "Done", "h", "quiet", None, 17)

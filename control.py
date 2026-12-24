@@ -38,6 +38,8 @@ LEARN_HZ = 1.2               # corrections faster than this are learned more and
 LEARN_MAX = 18.0             # mm, most a correction may move the target
 SPOT_SPEED = 45.0                                    # mm/s, moving to a place you picked
 RAMP = 1.5                                           # seconds to grow / shrink a shape
+BEHIND, FAR_BEHIND = 8.0, 18.0     # mm the ball is off when the plate can't tilt further / in any case: the shape slows down for it
+SLOWEST = 0.35               # ...to this part of the chosen speed at most
 
 
 def _polygon(points):
@@ -91,6 +93,7 @@ class ShapePath:
     def __init__(self):
         self.key = self.next_key = None
         self.size, self.speed = SIZE_START, 1.0
+        self.room = SIZE_MAX            # mm the camera can follow at this plate height: shapes stay inside
         self.learned = {}               # "shape@speed" -> {wave: correction}, as a fraction of the size
         self.spot = [Glide(0.0, SPOT_SPEED), Glide(0.0, SPOT_SPEED)]     # where the middle of it all is (x, y)
         self.reset()
@@ -98,9 +101,14 @@ class ShapePath:
     def reset(self):
         """Ball lost: start again from the middle."""
         self.r = self.u = self.rate = 0.0       # present size (mm), place on the path (laps), laps/s
-        self.key = None
+        self.key, self.pace = None, 1.0         # pace: below 1 while the shape waits for the ball
         for g in self.spot:
             g.x = g.v = g.goal = 0.0
+
+    @property
+    def full(self):
+        """The size it really runs at."""
+        return min(self.size, self.room)
 
     @property
     def name(self):
@@ -121,7 +129,7 @@ class ShapePath:
     def go_to(self, x, y):
         """Hold the ball at this place on the plate (mm), instead of in the middle."""
         n = math.hypot(x, y)
-        k = min(1.0, SIZE_MAX / n) if n else 1.0
+        k = min(1.0, min(SIZE_MAX, self.room) / n) if n else 1.0
         self.spot[0].goal, self.spot[1].goal = x * k, y * k
 
     def step(self, dt):
@@ -131,12 +139,21 @@ class ShapePath:
             self.key, self.u, self.rate = self.next_key, 0.0, 0.0
         if self.key is None:
             return
-        goal = self.size if self.key == self.next_key else 0.0
+        goal = self.full if self.key == self.next_key else 0.0
         d = SIZE_START / RAMP * dt
         self.r += max(-d, min(d, goal - self.r))
-        want = self.speed / SHAPES[self.key][2]
+        want = self.speed * self.pace / SHAPES[self.key][2]
         self.rate += max(-dt * 0.3, min(dt * 0.3, want - self.rate))
         self.u = (self.u + self.rate * dt) % 1.0
+
+    def wait_for(self, x, y, at_limit, dt):
+        """A fast, big shape on a crooked plate can need more tilt than there is. Then it slows down instead of losing the ball."""
+        (tx, ty), _, _ = self.target(plain=True)
+        behind = math.hypot(tx - x, ty - y)
+        if behind > (BEHIND if at_limit else FAR_BEHIND):
+            self.pace = max(SLOWEST, self.pace - dt * min(2.0, behind / 20.0))
+        else:
+            self.pace = min(1.0, self.pace + 0.04 * dt)
 
     def _memory(self):
         return self.learned.setdefault(f"{self.key}@{self.speed:.1f}", {})
@@ -144,9 +161,9 @@ class ShapePath:
     def learn(self, x, y, dt):
         """The ball is at (x, y). Whatever error comes back every lap is added to a correction of the target,
         so next lap the machine aims a little past it. Errors that don't repeat average out."""
-        if (self.key is None or self.key != self.next_key or abs(self.r - self.size) > 0.5
-                or abs(self.rate * SHAPES[self.key][2] - self.speed) > 0.02):
-            return                          # only at full size and full speed
+        if (self.key is None or self.key != self.next_key or abs(self.r - self.full) > 0.5
+                or self.pace < 0.85 or abs(self.rate * SHAPES[self.key][2] - self.speed * self.pace) > 0.02):
+            return                          # only at full size and (nearly) full speed
         (tx, ty), _, _ = self.target(plain=True)
         miss = complex(tx - x, ty - y) / self.r
         if abs(miss) * self.r > 25.0:       # pushed by hand or lost: nothing to learn from that

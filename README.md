@@ -8,9 +8,9 @@ A four-arm robot that balances a table-tennis ball on a clear plate, rolls it al
 
 | | Result |
 |---|---|
-| Longest run | **500 bounces in a row**, at heights from 84 to 300 mm |
+| Longest run | **500 bounces in a row**, nearly all at 300 mm (it stops at 500) |
 | Asked for 200 mm bounces | median 200 mm (77 bounces) |
-| Asked for 300 mm bounces | median 302 mm (93 bounces) |
+| Asked for 300 mm bounces | median 302 mm, typical spread 25 mm (495 bounces) |
 | Starting | pops the ball off the plate and starts bouncing by itself |
 | Shapes | circle, square, triangle, star, figure 8 |
 
@@ -18,7 +18,7 @@ The slider goes up to 300 mm: much above that the plate cannot push hard enough 
 
 ## How it works
 
-1. **See.** A 120 fps global-shutter camera looks up through the acrylic plate. The position of the ball in the picture gives x and y; its size gives the height.
+1. **See.** A 120 fps global-shutter camera looks up through the acrylic plate. The position of the ball in the picture gives x and y; its size gives the height. How fast it lands comes from its time in the air, which stays exact even high up.
 2. **Predict.** In the air only gravity and a little drag act on the ball, so a few pictures are enough to know when and where it will land.
 3. **Hit.** All four arms make one smooth cosine move that is fastest exactly at the moment of contact. A small tilt sends the ball back to the middle.
 4. **Learn.** After every bounce it corrects its idea of the ball's bounciness, how hard to hit, and which way is truly level.
@@ -96,6 +96,7 @@ Each step is a tag, so you can look at the project as it was.
 | `v14` | one window, guided calibration at launch |
 | `v15` | new window with sliders, 80 to 350 mm, plate no longer sinks: 150 of 150 at 250 mm |
 | `v16` | main buttons in one row, up to 300 mm, remembers shape speed and size: 500 in a row |
+| `v17` | steady 300 mm bounces, 120 fps all the time, calibration on one screen, new colours: 500 in a row at 300 mm |
 
 The versions were put into git afterwards from files and snapshots saved while building, with their original dates.
 

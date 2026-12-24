@@ -15,7 +15,6 @@ BASE_LIFT = 18.0             # mm above level: where the plate waits
 UP_MS, DOWN_MS = 80.0, 110.0 # the hit: up, and back down
 CAM_LATENCY = 0.025          # s from the picture being taken to having it here
 SEND_LATENCY = -0.004        # s, start of the hit (measured 24 Dec: contact came 8 ms after the fastest moment)
-PLATE_SPEED_MAX = 250.0      # mm/s at contact
 HEIGHT_SCALE = 1.055         # heights looked this much too big (gravity measured 10350 instead of 9810, 218 flights)
 DRAG = 0.131e-3              # air drag on a 40 mm, 2.7 g ball: slows it by DRAG * speed^2 (1/mm)
 TILT_MAX = 4.0               # degrees, to steer the ball
@@ -26,7 +25,7 @@ BOUNCINESS = 0.79            # speed out / speed in on a still plate (first gues
 # behaviour that fits the logs, not only the most likely one.
 GRIP = 0.10                  # sideways speed that survives a bounce
 TILT_WORKS = 0.35            # part of the asked tilt that really acts on the ball
-STEER_SPEED, STEER_POS = 0.6, 2.1   # tilt per sideways speed, and per distance from the middle / flight time
+STEER_SPEED, STEER_POS = 0.6, 1.8   # tilt per sideways speed, and per distance from the middle / flight time (2.1 zig-zagged a little)
 LEARN_LEVEL = 0.06           # how fast the true level is learned from the bounces
 LEAN_X, LEAN_Y = -0.0105, -0.0264   # the camera leans: mm sideways per mm of height (measured from 27 flights)
 
@@ -158,12 +157,23 @@ def landing(curve, z):
     return t0 + dt, x + vx * dt, y + vy * dt, math.sqrt(q), vx, vy
 
 
+def speed_in(air):
+    """Speed (mm/s) at which the ball lands after 'air' seconds in the air. High up the ball is small in the picture, so
+    its measured speed is 100 to 300 mm/s off; the time between two contacts is good to a few ms (1823 hits, 24 Dec)."""
+    return G * air / 2 * (1 - 0.08 * air * air)             # the last part is the drag
+
+
+def speed_out(air):
+    """Speed (mm/s) at which it left the plate, to stay in the air this long."""
+    return G * air / 2 * (1 + 0.08 * air * air)
+
+
 def speed_for(height):
     """Speed (mm/s) at which the ball must leave to rise 'height' mm through the air."""
     return math.sqrt(G / DRAG * (math.exp(2 * DRAG * height) - 1.0))
 
 
-def plan_hit(land, height, bounce, level=(0.0, 0.0), extra=0.0, top_speed=PLATE_SPEED_MAX):
+def plan_hit(land, height, bounce, level, extra, top_speed):
     """extra: plate speed added because earlier bounces came out too low (mm/s, learned).
     level: how far the plate is off true level (roll, pitch in degrees), learned from earlier bounces.
     -> plate speed at contact, stroke, roll, pitch to send the ball 'height' mm up and back to the middle."""

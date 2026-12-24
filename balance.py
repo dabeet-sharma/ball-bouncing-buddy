@@ -2,11 +2,9 @@
 """Ball Bouncer - the machine itself (used by buddy.py): settings, plate geometry, the link to the Teensy,
 the camera, finding the ball on the plate, and the slow moves up from and down to the towers.
 """
-import argparse, json, math, os, sys, time
-from collections import deque
+import json, math, os, sys, time
 import cv2
 import numpy as np
-import control as C
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(HERE, "bouncer_config.json")
@@ -25,6 +23,7 @@ MAX_TILT_RATE = 120.0        # degrees per second the tilt may change
 MOTOR_MIN, MOTOR_MAX = -20.0, 25.0     # MOTOR_MAX is replaced by the measured motor_max (calibration in buddy.py)
 TWIST_MAX = 1.9              # degrees, just inside the Teensy's own twist check
 UP, DOWN = 1, 2              # codes for the arrow keys (see ui.py)
+JOG_ACC = 60.0               # degrees/s^2, moving with the arrows
 RAISE_MAX = 75.0             # most the arms may be raised from the resting position, degrees
 RAISE_SPEED = 15.0           # top speed of the raise and lower moves, degrees per second
 LOWEST = 65.0                # degrees below horizontal, the Teensy goes no lower
@@ -45,10 +44,10 @@ DEFAULT_CFG = {
     "trim_roll": 0.0, "trim_pitch": 0.0, "gain": 1.0,
     "parked": None,          # after a clean finish: degrees below zero where the Teensy left the plate
     # measured by the calibration in buddy.py:
+    "bottom_seen": False,    # True once you saw the plate rest on the towers at the end of a run
     "down_deg": None,        # from horizontal down to where the plate touches the towers, degrees
     "motor_max": None,       # highest safe crank angle
     "work_lift": 0.0,        # height above level used for balancing, mm
-    "r_rest_px": None,       # ball radius in pixels when resting on the plate
 }
 EDGE_VEC = {"top": (0, -1), "bottom": (0, 1), "left": (-1, 0), "right": (1, 0)}
 
@@ -56,14 +55,28 @@ EDGE_VEC = {"top": (0, -1), "bottom": (0, 1), "left": (-1, 0), "right": (1, 0)}
 def load_cfg():
     cfg = dict(DEFAULT_CFG)
     if os.path.exists(CFG_PATH):
-        with open(CFG_PATH) as f:
-            cfg.update(json.load(f))
+        try:
+            with open(CFG_PATH) as f:
+                cfg.update(json.load(f))
+        except ValueError:                     # damaged file: start with a full calibration, but keep it to look at
+            os.replace(CFG_PATH, CFG_PATH + ".damaged")
+            print("The settings file was damaged. Please do the camera setup and a full calibration.")
+    for old in ("r_rest_px", "bounce_extra", "bounce_extras"):      # from earlier versions
+        cfg.pop(old, None)
     return cfg
 
 
+def write_json(path, data, **how):
+    """Write a new file and swap it in: a power cut in the middle can't leave half a file."""
+    with open(path + ".new", "w") as f:
+        json.dump(data, f, **how)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+
 def save_cfg(cfg):
-    with open(CFG_PATH, "w") as f:
-        json.dump(cfg, f, indent=2)
+    write_json(CFG_PATH, cfg, indent=2)
 
 
 # ---------------- kinematics ----------------
@@ -375,46 +388,43 @@ def fit_ball(pts, mask, cx, cy, radius, reach, enough=None):
     return float(c[0]), float(c[1]), real_r, seen
 
 
-def new_ball(gray, mask, r_calc, ratio):
-    """No idea where the ball is: try every dark blob and keep the one with the best round outline."""
-    best = None
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:3]:
-        if cv2.contourArea(c) < 0.25 * math.pi * r_calc * r_calc:
-            break
-        (bx, by), br = cv2.minEnclosingCircle(c)
-        x, y, bw, bh = cv2.boundingRect(c)
-        for f in ([ratio] if ratio else np.arange(0.80, 1.36, 0.06)):
-            for gx, gy in ((bx, by), (x + bw / 2, y + bh / 2)):
-                b = track_ball(gray, mask, gx, gy, r_calc * f)
-                if b and b[3] >= 0.5 and (best is None or b[3] > best[3]):
-                    best = b
-        if best and best[3] > 0.8:
-            break
-    return best
+class NewBall:
+    """No idea where the ball is: try every dark blob and keep the one with the best round outline.
+    That takes 50 ms, so it is spread over several pictures: a little in each, and the camera stays at full speed."""
+    def __init__(self):
+        self.todo, self.best = [], None
+
+    def look(self, gray, mask, r_calc, ratio, budget=0.002):
+        """-> the ball in this picture, or None (not there, or still searching)"""
+        t0 = time.perf_counter()
+        if not self.todo:
+            self.best = None
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:3]:
+                if cv2.contourArea(c) < 0.25 * math.pi * r_calc * r_calc:
+                    break
+                (bx, by), br = cv2.minEnclosingCircle(c)
+                x, y, bw, bh = cv2.boundingRect(c)
+                # 1.0 first: that is the usual size
+                for f in ([ratio] if ratio else sorted(np.arange(0.80, 1.36, 0.06), key=lambda f: abs(f - 1.0))):
+                    self.todo += [(bx, by, r_calc * f), (x + bw / 2, y + bh / 2, r_calc * f)]
+        while self.todo:
+            b = track_ball(gray, mask, *self.todo.pop(0))
+            if b and b[3] >= 0.5 and (self.best is None or b[3] > self.best[3]):
+                self.best = b
+            if (self.best and self.best[3] > 0.8) or not self.todo:
+                b, self.todo, self.best = self.best, [], None
+                b = track_ball(gray, mask, *b[:3]) if b else None       # it may be a few pictures old: is it still there?
+                return b if b and b[3] >= 0.5 else None
+            if time.perf_counter() - t0 > budget:
+                break
+        return None
 
 
 def put(vis, lines, y0=20, color=(0, 255, 255)):
     for i, t in enumerate(lines):
         cv2.putText(vis, t, (8, y0 + 20 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(vis, t, (8, y0 + 20 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-
-
-def draw_arm_labels(vis, cfg):
-    """Write M1..M4 on the image edges they face, so you can see what's what."""
-    if not cfg["front_edge"]:
-        return
-    h, w = vis.shape[:2]
-    pos = {"top": (w // 2, 18), "bottom": (w // 2, h - 8), "left": (6, h // 2), "right": (w - 80, h // 2)}
-    opp = {"top": "bottom", "bottom": "top", "left": "right", "right": "left"}
-    f, r = cfg["front_edge"], cfg["right_edge"]
-    labels = {f: "M1 front", opp[f]: "M3 back", r: "M4 right", opp[r]: "M2 left"}
-    for edge, txt in labels.items():
-        x, y = pos[edge]
-        if edge in ("top", "bottom"):
-            x -= 30
-        cv2.putText(vis, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
-        cv2.putText(vis, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 160, 0), 1)
 
 
 def view_scale(cfg, lift):
@@ -488,7 +498,7 @@ def move_all(teensy, target, cap=None, note="Press Space to stop at any time"):
         u = min(1.0, (time.time() - t0) / secs)
         teensy.all_to(a0 + d * (0.5 - 0.5 * math.cos(math.pi * u)))
         if cap is not None:
-            show(cap, ["Going up" if d > 0 else "Going down", note])
+            show(cap, ["Going up" if d > 0 else "Going down", note, reading(teensy)])
             if (cv2.waitKey(1) & 0xFF) in (ord('q'), ord(' ')):
                 return False
         check_errors(teensy)
@@ -511,26 +521,47 @@ def check_errors(teensy):
             raise RuntimeError(f"Teensy: {m}")
 
 
+def reading(teensy):
+    return f"cranks at {teensy.above_rest - teensy.zero_at:+.1f}°" if teensy.up else f"raised {teensy.above_rest:.1f}°"
+
+
 def jog(teensy, cap, lines, lowest, highest, step=1.0):
-    """You move all 4 arms with the up / down arrows (or u / j) until it's right. Enter -> True, q -> False."""
-    limit, t_limit = "", 0.0
+    """You move all 4 arms with the up / down arrows (or u / j) until it's right. Enter -> True, q -> False.
+    The screen stays the same while the arms move. They never run more than 2 steps behind your presses,
+    so they stop almost at once when you let go. Space stops them right there."""
+    t_limit, goal, speed, done, last = 0.0, teensy.above_rest, 0.0, False, time.time()
+    t_open = last + 0.7                               # a late click on Stop must not count as 'yes'
     while True:
-        show(cap, lines + ([limit] if time.time() - t_limit < 3 else []) + [f"cranks at {teensy.above_rest - teensy.zero_at:+.1f}°" if teensy.up else
-                           f"raised {teensy.above_rest:.1f}°"])
-        teensy.all_to(teensy.above_rest)              # keep talking so the Teensy knows we're here
+        show(cap, lines + (["This is as far as it may go in this step."] if time.time() - t_limit < 3 else []) + [reading(teensy)])
+        now = time.time(); dt = min(0.05, now - last); last = now
+        left = goal - teensy.above_rest
+        want = math.copysign(min(RAISE_SPEED, math.sqrt(2 * JOG_ACC * abs(left))), left)      # slows down before the goal
+        speed += max(-JOG_ACC * dt * 1.5, min(JOG_ACC * dt * 1.5, want - speed))
+        if abs(left) <= max(0.02, abs(speed) * dt):
+            speed = 0.0
+            teensy.all_to(goal)                       # (also keeps talking, so the Teensy knows we're here)
+            if done:
+                return True
+        else:
+            teensy.all_to(teensy.above_rest + speed * dt)
         check_errors(teensy)
         k = cv2.waitKey(1) & 0xFF
         if k == ord('q'):
             return False
         if k in (10, 13):
-            return True
-        if k in (UP, DOWN, ord('u'), ord('j')):
-            goal = teensy.above_rest + (step if k in (UP, ord('u')) else -step)
+            done = now > t_open                       # as soon as the arms have arrived
+        elif k == ord(' '):
+            goal, speed, done = teensy.above_rest, 0.0, False
+        elif k in (UP, DOWN, ord('u'), ord('j')):
+            done, d = False, step if k in (UP, ord('u')) else -step
+            here = teensy.above_rest
+            if (goal - here) * d < 0:                 # the other way: turn round now
+                goal = here
+            goal = max(here - 2 * step, min(here + 2 * step, goal + d))
             if not lowest - 0.01 <= goal <= highest + 0.01:
-                limit, t_limit = "This is as far as it may go in this step.", time.time()
+                t_limit = time.time()
             goal = max(lowest, min(highest, goal))
-            if goal != teensy.above_rest and not move_all(teensy, goal, cap):
-                return False
+        time.sleep(0.002)
 
 
 def raise_to_level(teensy, cap, cfg):
@@ -565,7 +596,7 @@ def find_touchdown(teensy, cap, cfg):
            teensy.zero_at - LOWEST, teensy.zero_at):
         down = teensy.zero_at - teensy.above_rest
         if down > 15.0:
-            cfg["down_deg"] = round(down, 2)
+            cfg["down_deg"], cfg["bottom_seen"] = round(down, 2), False     # looked at once more at the end of the run
             save_cfg(cfg)
             print(f"Saved: the towers are {down:.1f} degrees below horizontal.")
             return True
@@ -578,15 +609,17 @@ def lost_degrees(mm):
     return plate_to_motors(0, 0, 18.0)[0] - plate_to_motors(0, 0, 18.0 - min(45.0, mm))[0] if mm > 0 else 0.0
 
 
-def go_down(teensy, cap, cfg):
+def go_down(teensy, cap, cfg, look=False):
     """Finish: back onto the towers. Measured from the horizontal position you confirmed, not from
     the number of steps on the way up, so skipped steps can't push the plate into the towers."""
     if not teensy.up:
         move_all(teensy, 0.0, cap, "Press Space the moment it touches the towers")
-    elif teensy.zero_at > 0:                          # (0 = --levelstart or --dry: nothing to lower)
+    elif teensy.zero_at > 0:
         if cfg["down_deg"]:
             down = max(0.0, min(LOWEST, cfg["down_deg"]) - lost_degrees(teensy.sunk))     # it is part of the way down already
-            move_all(teensy, teensy.zero_at - down, cap, "Press Space if it already rests on the towers")
+            there = move_all(teensy, teensy.zero_at - down, cap, "Press Space if it already rests on the towers")
+            if look and teensy.sunk == 0 and not (there and cfg.get("bottom_seen")):
+                confirm_bottom(teensy, cap, cfg)
         else:
             find_touchdown(teensy, cap, cfg)
 
@@ -618,14 +651,24 @@ def smooth_moves(teensy, cap, keyframes, hz=50, can_stop=True, title="Moving", e
     return True
 
 
-def finish(teensy, cap, cfg):
+def confirm_bottom(teensy, cap, cfg):
+    """The saved bottom may be too high or too low: you look, correct it with the arrows, and from then on it is right."""
+    if jog(teensy, cap, ["Does the plate rest on the towers?", "Lower it with the down arrow until it just touches."],
+           teensy.zero_at - LOWEST, teensy.zero_at):
+        down = teensy.zero_at - teensy.above_rest
+        if down > 15.0:
+            cfg["down_deg"], cfg["bottom_seen"] = round(down, 2), True
+            print(f"Saved: the towers are {down:.1f} degrees below horizontal.")
+
+
+def finish(teensy, cap, cfg, look=False):
     """Always end the same way: level, down onto the towers, stop."""
     try:
         if teensy.up:
             _, _, l = teensy.last_pose
             if teensy.above_rest == teensy.zero_at:                # the last move was a plate pose
                 smooth_moves(teensy, cap, [(0, 0, l, 0.7), (0, 0, 0, 0.5 + l / 12)], can_stop=False)
-        go_down(teensy, cap, cfg)
+        go_down(teensy, cap, cfg, look)
         time.sleep(0.3)
     except Exception as e:
         print(f"Could not finish the way down ({e}). Hold the plate, then switch the 48 V off.")
@@ -647,23 +690,7 @@ def load_learned(path):
 
 
 def save_learned(path):
-    with open(LEARNED, "w") as f:
-        json.dump({s: {k: [round(c.real, 5), round(c.imag, 5)] for k, c in m.items()}
-                   for s, m in path.learned.items() if m}, f)
-
-
-def open_log():
-    """One line per camera frame in logs/, to tune the physics from real runs. Keeps the last 20."""
-    try:
-        d = os.path.join(HERE, "logs")
-        os.makedirs(d, exist_ok=True)
-        for old in sorted(f for f in os.listdir(d) if f.startswith("run_") and f.endswith(".csv"))[:-19]:
-            os.remove(os.path.join(d, old))
-        f = open(os.path.join(d, time.strftime("run_%Y%m%d_%H%M%S.csv")), "w")
-        f.write("time,seen_x,seen_y,x,y,vx,vy,roll,pitch,lift,target_x,target_y,shape,rejected,radius,visible\n")
-        return f
-    except OSError as e:
-        print("No log file:", e)
+    write_json(LEARNED, {s: {k: [round(c.real, 5), round(c.imag, 5)] for k, c in m.items()} for s, m in path.learned.items() if m})
 
 
 if __name__ == "__main__":

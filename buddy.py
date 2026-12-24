@@ -29,12 +29,17 @@ G = K.G
 HEIGHT_MIN, HEIGHT_MAX = 80.0, 300.0
 PRESETS = {"1": 120.0, "2": 200.0, "3": 250.0, "4": 300.0}          # quick keys; every mm in between works too
 LEARN_AIM = 0.04                                    # how fast a landing spot that is always off the middle is corrected
+AIM_MAX = 40.0                                       # mm, most it may aim beside the middle (20 was not enough on 24 Dec)
 LEARN_AT = np.array([80.0, 150.0, 250.0, 350.0, 500.0])              # heights at which the extra push is remembered
 PLATE_TOP = 32.0                                    # mm above level, highest point of a hit
 PLATE_SPEED_MAX = 480.0                             # mm/s at contact, for the tall bounces
 SUNK = 3.0                                          # mm; smaller differences are measuring noise
 CROOKED = 2.5                                       # degrees off level that are worth a warning
+GROWN = 1.0                                         # degrees more than right after setting zero: then the arms moved, not the table
+VIEW_MARGIN = 11.0                                  # mm between a shape and the edge of the picture, or the ball gets out of sight
 CLEAN, ROUGH = 8.0, 14.0                             # mm the sightings may be off the curve: to learn from it, to hit the ball
+LEARN_BOUNCE = 0.05                                 # how fast the bounciness of the ball is learned...
+LEARN_PUSH, LEARN_PUSH_FIRST = 0.10, 0.25           # ...and the extra push; faster for the first hits at a new height
 SIDE_MAX = 88.0                                     # mm from the middle: further out it is not hit any more
 QUICK_UP, QUICK_DOWN = 60.0, 60.0                   # ms, short strokes while the ball is still low
 QUICK_SPEED = 335.0                                 # mm/s, plate speed for those
@@ -63,8 +68,8 @@ class Buddy:
         self.goal, self.auto, self.armed = int(cfg.get("bounce_goal", 0)), False, False
         self.rest, self.sizes, self.hits, self.best = None, [], 0, int(cfg.get("best_hits", 0))
         self.bounce, self.aimed = K.BOUNCINESS, self.height
-        old = cfg.get("bounce_extras")
-        self.extras = np.array(old if old and len(old) == len(LEARN_AT) else [cfg.get("bounce_extra", 0.0)] * len(LEARN_AT), float)
+        old = cfg.get("bounce_push")
+        self.extras = np.array(old if old and len(old) == len(LEARN_AT) else [-20.0] * len(LEARN_AT), float)     # -20: from 1800 hits
         self.level = list(cfg.get("bounce_level", (0.0, 0.0)))
         self.hold = None                                       # tilt that held the ball still before the last run
         self.lifts = np.arange(0.0, 37.0, 0.5)
@@ -73,13 +78,15 @@ class Buddy:
         self.t_air = self.t_end = self.t_calm = self.t_up = self.t_held = 0.0
         self.start_wait, self.start_try, self.start_top = float(cfg.get("start_wait", START_WAITS[0])), 0, 0.0
         self.self_started = self.ran = False
-        self.last_quick, self.last_v = True, 0.0
+        self.last_quick, self.last_v, self.last_in = True, 0.0, 0.0
+        self.since = 0                                         # hits since the height was changed
         self.motors = list(t.last)                             # estimate of the real motor angles
         self.were = deque([self.motors], maxlen=5)             # ...and in the last few frames
         m = B.plate_to_motors(1.0, 0.0, K.BASE_LIFT)
         self.deg_per_deg = 1.0 / (m[2] - m[0])                 # plate tilt per degree of difference between two arms
         self.landings, self.rises = deque(maxlen=40), deque(maxlen=60)
         self.view, self.again, self.run_top = {}, False, []
+        self.search = B.NewBall()
         self.glimpse = None                                    # where a new ball was just seen (px), to look there first
         self.warned = self.told_sunk = 0.0
         self.heights, self.h0, t.sunk = [], None, 0.0          # real plate height, seen by the camera
@@ -88,16 +95,28 @@ class Buddy:
         self.can_bounce = not t.suspect and bounce_range_ok()
         link.on_set = self.set
 
-    def check_level(self, off, now):
-        """Tell the user when the plate has become crooked. Everything still works, but there is less room to steer."""
-        self.cfg["crooked"] = round(off, 1)
-        if off > CROOKED and now - self.warned > 90:
+    def check_level(self, still, now):
+        """still: the tilt (roll, pitch) that holds the ball, so the plate really leans the other way. Tell the user when
+        that is a lot. Everything still works, but there is less room to steer."""
+        cfg, off = self.cfg, math.hypot(*still)
+        cfg["crooked"] = round(off, 1)
+        if off < (cfg.get("crooked_start") or 90.0):           # the first time after setting zero, or the table was levelled
+            cfg["crooked_start"] = round(off, 1)
+        if off > CROOKED and now - self.warned > 300:
             self.warned = now
-            self.notice = (f"The plate is {off:.1f}° off level. Quit, switch the 48 V off and on, then set zero again.", now + 12)
+            sides = [(abs(still[0]), "back" if still[0] < 0 else "front"), (abs(still[1]), "left" if still[1] > 0 else "right")]
+            high = " and ".join(name for v, name in sides if v > 0.4 * off)
+            what = "Quit, 48 V off and on, then set zero." if crooked_grew(cfg) else "Is the table level?"
+            self.notice = (f"The plate leans {off:.1f}°: too high at the {high}. {what}", now + 12)
 
-    def check_height(self, distance, now):
+    def check_height(self, distance, seen, now):
         """The ball lies still on the plate: its size tells how high the plate really is. If steps got lost, the plate is
-        lower than the motors were told, and the way down must be shorter."""
+        lower than the motors were told, and the way down must be shorter. seen: part of the outline that is visible.
+        With a poor outline the ball looks smaller than it is, so those pictures don't count."""
+        if seen < 0.8:
+            if seen < 0.7:
+                self.heights = []
+            return
         h = distance - 0.86 * self.lift.x                      # 0.86: measured at lift 0, 18 and 36
         self.heights = (self.heights + [h])[-60:]
         if len(self.heights) < 60 or np.std(self.heights) > 1.5:
@@ -125,12 +144,15 @@ class Buddy:
             self.path.reset()
         n = math.hypot(*want)
         k = min(1.0, cap_deg / n) if n else 1.0
+        if self.ctl.est and self.path.key:
+            self.path.wait_for(*self.ctl.est[:2], k < 1.0, dt)
         step = B.MAX_TILT_RATE * dt
         self.tilt = [a + max(-step, min(step, k * w - a)) for a, w in zip(self.tilt, want)]
 
     def balance_step(self, gray, now, dt):
         cfg, (h, w) = self.cfg, gray.shape
         r_calc = B.expected_radius(self.lift.x, cfg)
+        self.path.room = self.size_max()
         _, mask = B.find_ball(gray, B.ball_threshold(gray, cfg), cfg["min_r"], cfg["dark"], cfg["max_r"])
         ball = None
         if self.ctl.est:
@@ -139,7 +161,7 @@ class Buddy:
         elif self.glimpse:                                     # seen one frame ago: much faster than searching everywhere
             ball = B.track_ball(gray, mask, *self.glimpse)
         if ball is None:
-            ball = B.new_ball(gray, mask, r_calc, self.ball_r if self.ctl.est else None)
+            ball = self.search.look(gray, mask, r_calc, self.ball_r if self.ctl.est else None)
         self.glimpse = ball[:3] if ball else None
         if ball and ball[3] > 0.6:
             q = ball[2] / r_calc
@@ -153,12 +175,12 @@ class Buddy:
                     break
             self.tilt = [part * v for v in self.tilt]
         self.ctl.applied(*self.tilt, dt)
-        if self.ctl.resting and ball and ball[3] > 0.6 and self.lift.there:
-            self.check_height(math.sqrt((self.eye.f20 / ball[2]) ** 2 + 400.0) / K.HEIGHT_SCALE, now)
+        if self.ctl.resting and ball and self.lift.there:
+            self.check_height(math.sqrt((self.eye.f20 / ball[2]) ** 2 + 400.0) / K.HEIGHT_SCALE, ball[3], now)
         else:
             self.heights = []
         if self.ctl.resting:
-            self.check_level(math.hypot(*self.ctl.calm), now)
+            self.check_level(self.ctl.calm, now)
         self.phase = ("PAUSED" if self.paused else "looking for the ball" if not self.ctl.est
                       else "holding still" if self.ctl.resting else self.path.name)
         self.msg = ("Calibrate first, then it can bounce" if now - self.sorry < 4 else
@@ -213,7 +235,7 @@ class Buddy:
         calm = bool(e and ball and self.lift.there and math.hypot(e[0], e[1]) < 15 and math.hypot(e[2], e[3]) < 40)
         self.sizes = (self.sizes + [ball[2]])[-100:] if calm else []
         if calm and abs(z or 0.0) < 5:
-            self.check_height(ball[2], now)
+            self.check_height(ball[2], ball[3][3], now)
         else:
             self.heights = []
         if len(self.sizes) == 100 and np.std(self.sizes) < 1.5:       # how big it looks at rest: that is height zero
@@ -237,7 +259,7 @@ class Buddy:
                 if moved > 1.2:
                     self.notice = (f"The plate tilted {moved:.1f}° during that run. Check that no crank slipped.", now + 12)
                     print(f"NOTE: the plate's level moved {moved:.1f} degrees during that run: a motor lost steps, or a crank slipped.")
-            self.check_level(math.hypot(*still), now)
+            self.check_level(still, now)
             self.hold, self.ran = still, False
             self.level = [-still[0], -still[1]]
         if self.paused:
@@ -348,13 +370,11 @@ class Buddy:
                     break
 
     def judge(self, c, top):
-        """How well did the last hit go? Learn bounciness and true level from it."""
+        """How well did the last hit go? Learn the true level from it."""
         v_plate, v_in, vx, vy, roll, pitch, quick = self.planned
         v0 = c[2] + G * (c[0] - self.contact)
         got = (v0 - v_plate) / (v_in + v_plate)
         if not quick:
-            if 0.5 < got < 1.0:
-                self.bounce += 0.4 * (got - self.bounce)
             push = (1 + self.bounce) * (v_in + v_plate)
             for k, (v, v_now, asked) in enumerate(((vy, c[6], roll), (vx, c[4], pitch))):
                 off = math.degrees((K.GRIP * v - v_now) / push) - K.TILT_WORKS * asked
@@ -375,7 +395,13 @@ class Buddy:
         """The bounce that aimed for 'height' needed this much more. Heights close by learn along with it."""
         near = np.exp(-((LEARN_AT - height) / 90.0) ** 2)
         self.extras = np.clip(self.extras + more * near / np.interp(height, LEARN_AT, near), -140.0, 120.0)
-        self.cfg["bounce_extras"] = [round(float(v), 1) for v in self.extras]
+        self.cfg["bounce_push"] = [round(float(v), 1) for v in self.extras]
+
+    def with_speed(self, land):
+        """The same landing, with the speed that belongs to its time in the air since the last contact."""
+        air = land[0] - self.contact if self.contact else 0.0
+        v = K.speed_in(air)
+        return (*land[:3], v, *land[4:]) if 0.25 < air < 0.9 and abs(v - land[3]) < 0.35 * land[3] else land
 
     @staticmethod
     def up_time(v):
@@ -393,6 +419,7 @@ class Buddy:
         """Get the plate ready for the next landing, and hit at the right moment. -> tilt to wait with"""
         if self.goal and self.hits >= self.goal:
             return 0.0, 0.0
+        land = self.with_speed(land)
         need = self.need(land[3])
         quick = land[3] < 1150.0                               # still low: short, fast strokes
         there = (land[0], land[1] + self.aim[0], land[2] + self.aim[1], *land[3:])
@@ -409,7 +436,7 @@ class Buddy:
             if B.pose_ok(goal) and max(motor_speed(m, goal, up) for m in self.were) < MOTOR_SPEED:
                 break
         v *= stroke / full
-        hit = K.landing(c, lift - K.BASE_LIFT + stroke / 2) or land
+        hit = self.with_speed(K.landing(c, lift - K.BASE_LIFT + stroke / 2) or land)
         go = hit[0] - up / 2000.0 - K.SEND_LATENCY
         if math.hypot(hit[1], hit[2]) > SIDE_MAX:
             self.expect = land[0]
@@ -430,10 +457,16 @@ class Buddy:
             self.run_top.append((self.aimed, rise))
             miss = max(-150.0, min(150.0, math.sqrt(2 * G * self.aimed) - G * air / 2))   # the height it was hit for, not today's wish
             at_limit = self.last_v >= PLATE_SPEED_MAX if miss > 0 else self.last_v <= 20.0    # can't push harder / softer
-            if not self.last_quick and not at_limit and 0.1 < air < 0.9:
-                self.learn_extra(self.aimed, 0.25 * miss / (1 + self.bounce))
+            if not self.last_quick and 0.1 < air < 0.9:
+                if not at_limit:
+                    rate = max(LEARN_PUSH, min(LEARN_PUSH_FIRST, 0.5 / max(1, self.since)))
+                    self.learn_extra(self.aimed, rate * miss / (1 + self.bounce))
+                got = (K.speed_out(air) - self.last_v) / (self.last_in + self.last_v)
+                if 0.5 < got < 1.0:
+                    self.bounce += LEARN_BOUNCE * (got - self.bounce)
         if self.hits == 0:
             self.run_top = []
+        self.since = 0 if self.hits == 0 or abs(self.height - self.aimed) > 15 else self.since + 1
         self.hits, self.aimed = self.hits + 1, self.height
         rest = (0, 0, self.low())
         down = max(down, down * motor_speed(goal, B.plate_to_motors(*rest), down) / MOTOR_SPEED)
@@ -441,11 +474,11 @@ class Buddy:
         self.busy_until = max(go, now) + (up + down) / 1000.0 + 0.004
         if self.self_started and self.hits == 1:               # this rhythm works, remember it
             self.cfg["start_wait"], self.start_try = self.start_wait, 0
-        self.ran, self.last_quick, self.last_v = True, quick, v
+        self.ran, self.last_quick, self.last_v, self.last_in = True, quick, v, hit[3]
         self.contact, self.planned, self.expect = hit[0], (v, hit[3], hit[4], hit[5], peak[0], peak[1], quick), None
         self.landings.append((hit[1], hit[2]))
         if not quick and self.hits > 4:
-            self.aim = [max(-20.0, min(20.0, a + LEARN_AIM * max(-30.0, min(30.0, p)))) for a, p in zip(self.aim, hit[1:3])]
+            self.aim = [max(-AIM_MAX, min(AIM_MAX, a + LEARN_AIM * max(-30.0, min(30.0, p)))) for a, p in zip(self.aim, hit[1:3])]
             self.cfg["bounce_aim"] = [round(a, 2) for a in self.aim]
         self.fly.clear()
         self.note = (f"hit {self.hits} x {hit[1]:.0f} y {hit[2]:.0f} vin {hit[3]:.0f} vplate {v:.0f} up {up:.0f} "
@@ -495,7 +528,8 @@ class Buddy:
         elif name == "show_data": cfg["show_data"] = bool(value)
 
     def size_max(self):
-        return min(C.SIZE_MAX, 0.9 * 240 * B.view_scale(self.cfg, self.lift.x))
+        """Biggest shape the camera can follow: a low plate is close to the camera, so it sees less of it."""
+        return min(C.SIZE_MAX, B_H / 2 * B.view_scale(self.cfg, self.lift.x) - VIEW_MARGIN)
 
     def key(self, k, now):
         ch, cfg, bal = chr(k), self.cfg, self.mode == "BALANCE"
@@ -522,7 +556,7 @@ class Buddy:
             if ch in C.SHAPES: self.path.choose(ch)
             elif ch == '0': self.path.choose(None)
             elif up: self.set("lift", self.lift.goal + up)
-            elif more: self.set("size", self.path.size + 2 * more)
+            elif more: self.set("size", self.path.full + 2 * more)
             elif fast: self.set("speed", self.path.speed + 0.1 * fast)
         elif ch == 'b':
             if self.phase == "AIR" or self.armed:
@@ -553,7 +587,7 @@ class Buddy:
                  phase={"READY": "ready" if self.rest and self.ctl.est else "waiting for the ball", "HAND": "waiting for the drop", "AIR": "bouncing"}.get(self.phase, self.phase),
                  edges=(cfg["front_edge"], cfg["right_edge"]), mmpp=B.view_scale(cfg, self.lift.x), hits=self.hits, best=self.best,
                  goal=self.goal, height=self.height, gain=cfg["gain"], dark_pct=cfg["dark_pct"], trim=(cfg["trim_roll"], cfg["trim_pitch"]),
-                 shape=self.path.next_key or "0", size=self.path.size, rate=self.path.speed, lift=self.lift.x, lift_goal=self.lift.goal,
+                 shape=self.path.next_key or "0", size=self.path.full, rate=self.path.speed, lift=self.lift.x, lift_goal=self.lift.goal,
                  lift_top=self.lift_top, tilt=tuple(self.tilt), motors=tuple(self.t.last), level=tuple(self.level), extra=self.extra,
                  landings=list(self.landings), rises=list(self.rises), z=z, ball_px=tuple(ball) if ball else None,
                  x=xy[0] if xy else None, y=xy[1] if xy else None, can_bounce=self.can_bounce, height_range=(HEIGHT_MIN, HEIGHT_MAX),
@@ -623,6 +657,11 @@ class Buddy:
 B_W, B_H = 640, 480
 
 
+def crooked_grew(cfg):
+    """Does the plate lean more than right after setting zero? Then steps got lost or a crank slipped."""
+    return (cfg.get("crooked") or 0.0) - (cfg.get("crooked_start") or 0.0) > GROWN
+
+
 def motor_speed(a, b, ms):
     """Fastest motor speed (deg/s) in a timed move from motor angles a to b."""
     return max(abs(q - p) for p, q in zip(a, b)) * math.pi / 2 / (ms / 1000.0)
@@ -658,10 +697,13 @@ def use_our_window(link):
             bar = link.bar
         elif pick:
             bar = [QUIT]
+        elif first.endswith("?") and link.leaving:             # the last question, it is quitting already
+            bar = [("primary", 13, "Yes, it rests"), ("jog", 0, "")]
         elif first.endswith("?"):
             bar = [("primary", 13, "Yes, continue"), ("jog", 0, ""), QUIT]
         else:
-            bar = [("danger", " ", "Stop")] if "Space" in " ".join(lines) else []
+            # it moves by itself: the same screen, with Stop where "Yes, continue" was
+            bar = [("jog off", 0, ""), ("danger", " ", "Stop") if "Space" in " ".join(lines) else ("none", 0, ""), ("none", 0, "Quit")]
         link.send(vis if vis.ndim == 2 else vis[:, :, 0],
                   {"lines": lines, "reading": reading, "step": link.step, "bar": bar, "pick": pick, "leaving": link.leaving})
     link.bar = link.step = None
@@ -758,14 +800,14 @@ def start(t, cap, cfg, link):
         return False
     known = bool(cfg["down_deg"] and cfg["motor_max"])
     pos, parked = t.where(), cfg.get("parked")
-    same = bool(known and parked and pos and max(abs(p + parked) for p in pos) < 0.1)
+    same = bool(known and cfg.get("bottom_seen") and parked and pos and max(abs(p + parked) for p in pos) < 0.1)
     held_up = bool(pos and not same and max(map(abs, pos)) > 0.05 and max(pos) > 8.0 - (cfg["down_deg"] or 55.0))
     crooked = cfg.get("crooked") or 0.0
     more = [("quiet", "c", "Camera setup"), QUIT]
     while True:
         if same:
             lines = ["Welcome back", "It still knows its zero and its range from last time.", "• 48 V stayed on since then", "• No ball on the plate"]
-            if crooked > CROOKED:
+            if crooked > CROOKED and crooked_grew(cfg):
                 lines[1] = f"The plate was {crooked:.1f}° crooked. To straighten it: 48 V off and on again, then set zero."
             bar = [("primary", 13, "Start"), ("plain", "z", "Set zero again")]
         else:
@@ -790,7 +832,7 @@ def start(t, cap, cfg, link):
     if k == ord('z'):
         if not B.raise_to_level(t, cap, cfg):
             return False
-        cfg["crooked"] = 0.0
+        cfg["crooked"], cfg["crooked_start"] = 0.0, None
         if not t.suspect:
             return True
         k = ask(t, cap, link, ["Really horizontal?", f"It took {t.above_rest:.0f}° to get here, last time {cfg['down_deg']:.0f}°. That is fine if the plate started higher or lower.",
@@ -801,7 +843,7 @@ def start(t, cap, cfg, link):
             return True
         if k == ord('q'):
             return False
-    cfg["crooked"] = 0.0
+    cfg["crooked"], cfg["crooked_start"] = 0.0, None
     return finish_calibration(t, cap, cfg, link)
 
 
@@ -851,6 +893,7 @@ def main():
             try:
                 buddy.run()
             finally:
+                time.sleep(max(0.0, min(0.5, buddy.busy_until - time.time())))      # finish the last hit: stopping dead loses steps
                 buddy.save()
             ready = False
             if buddy.again:                                   # k: calibrate again
@@ -866,7 +909,7 @@ def main():
         link.leaving, link.on_set = True, None
         try:
             if t.zero_at or t.above_rest:                     # it has moved: put it down
-                B.finish(t, cap, cfg)
+                B.finish(t, cap, cfg, look=not link.gone and not t.suspect)
                 remember_parked(t, cfg)
         finally:
             link.close()

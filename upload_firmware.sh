@@ -10,7 +10,7 @@ CLI=$(command -v arduino-cli || echo "$HOME/.local/bin/arduino-cli")
 echo "Compiled OK."
 [ "${1:-}" = check ] && exit 0
 if [ -e /dev/ttyACM0 ] && fuser -s /dev/ttyACM0; then
-  echo "Another program is using the Teensy. Close it first (balance.py?)."; exit 1
+  echo "Another program is using the Teensy. Close it first (buddy.py?)."; exit 1
 fi
 read -rp "Is the 48 V OFF? Type y to upload: " a
 [ "$a" = y ] || { echo "Nothing uploaded."; exit 1; }
