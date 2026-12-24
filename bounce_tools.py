@@ -148,10 +148,22 @@ def tool_height(args):
 
 
 def tool_taps(args):
-    print("\nSTART POSITION CHECK: plate level, cranks horizontal, nothing on the plate, 48 V ON.")
+    rest = B.load_cfg()["rest_deg"]
+    if not rest and not args.dry:
+        sys.exit("Run balance.py once first (it learns how far to raise the plate).")
+    print("\nSTART POSITION CHECK: plate resting on the motor towers, nothing on it, 48 V ON.")
     input("Press Enter when ready (Ctrl+C to stop at any time) ")
     t = TimedTeensy(args.port, args.dry)
-    t.cmd("Z"); time.sleep(0.2)
+    try:
+        t.set_zero(start=True)
+        B.move_all(t, rest or 0.0)
+        t.set_zero()
+        if input("Are all 4 cranks horizontal? Type y to start tapping: ").strip().lower() != "y":
+            raise KeyboardInterrupt
+    except (KeyboardInterrupt, EOFError):
+        print("Going back down.")
+        B.move_all(t, 0.0); time.sleep(0.3); t.cmd("S")
+        return
     print(f"Tapping: up {args.lift} mm in {args.up} ms, down in {args.down} ms, every {args.every} s. Ctrl+C to stop.")
     try:
         n = 0
@@ -173,6 +185,8 @@ def tool_taps(args):
         t.cmd("X"); time.sleep(0.1)
         t.timed(500, 0, 0, 0)          # settle back to level
         time.sleep(0.6)
+        B.move_all(t, 0.0)             # down onto the towers
+        time.sleep(0.3); t.cmd("S")
 
 
 def main():

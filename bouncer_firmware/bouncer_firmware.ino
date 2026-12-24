@@ -1,4 +1,4 @@
-// Ball Bouncer - Teensy 4.1 firmware v3.1 (smoother streaming)
+// Ball Bouncer - Teensy 4.1 firmware v4 (home at rest, taller range)
 // Two ways to move, both keep all 4 motors together so the plate never twists:
 //
 //   STREAMING (balancing):  M a1 a2 a3 a4
@@ -12,6 +12,7 @@
 // Other commands:
 //   X   clear the timed queue and hold      Z   this position is zero
 //   S   stop and hold                       ?   report:  A a1 a2 a3 a4 queue
+//   H d the plate is resting on the towers: all cranks are d degrees BELOW horizontal
 //
 // Safety (always applied): per-motor angle limits, flat-plate ("twist") check,
 // speed limits, and hold if the Pi goes quiet in streaming mode.
@@ -26,7 +27,9 @@ const int SIGN[4]     = {-1, -1, -1, -1};   // all 4 motors turned the wrong way
 
 // ---- safety limits ----
 const float MIN_DEG       = -20.0f;
-const float MAX_DEG       =  25.0f;
+const float MAX_DEG       =  45.0f;     // the Pi uses a lower limit, measured with range_finder.py
+const float REST_MIN_DEG  = -65.0f;     // below MIN_DEG only pure lifts (all 4 equal), to and from rest
+const float LIFT_SPREAD   =   0.3f;     // 'equal' means within this many degrees
 const float TWIST_MAX     =   2.0f;     // |(M1+M3)-(M2+M4)|, degrees
 const float VMAX_DEG_S    = 120.0f;     // streaming top speed
 const float ACC_DEG_S2    = 1500.0f;    // streaming acceleration
@@ -148,7 +151,10 @@ void stepISR() {
 bool parse4(char *s, float a[4]) { return sscanf(s, "%f %f %f %f", &a[0], &a[1], &a[2], &a[3]) == 4; }
 
 const char* checkPose(float a[4]) {
-  for (int i = 0; i < 4; i++) if (!(a[i] >= MIN_DEG && a[i] <= MAX_DEG)) return "ERR limit";
+  float lo = a[0], hi = a[0];
+  for (int i = 1; i < 4; i++) { lo = fminf(lo, a[i]); hi = fmaxf(hi, a[i]); }
+  float floorDeg = (hi - lo <= LIFT_SPREAD) ? REST_MIN_DEG : MIN_DEG;
+  for (int i = 0; i < 4; i++) if (!(a[i] >= floorDeg && a[i] <= MAX_DEG)) return "ERR limit";
   if (fabsf((a[0] + a[2]) - (a[1] + a[3])) > TWIST_MAX) return "ERR twist";
   return 0;
 }
@@ -221,6 +227,15 @@ void handleLine(char *s) {
     for (int i = 0; i < 4; i++) { posSteps[i] = 0; tgtSteps[i] = 0; vel[i] = 0; frac[i] = 0; }
     interrupts();
     Serial.println("OK zero");
+  } else if (s[0] == 'H') {
+    float d;
+    if (sscanf(s + 1, "%f", &d) != 1 || !(d >= 0 && d <= -REST_MIN_DEG)) { Serial.println("ERR format"); return; }
+    long p = lroundf(-d * STEPS_PER_DEG);
+    noInterrupts();
+    qLen = 0; timedActive = false; paceLeft = 0;
+    for (int i = 0; i < 4; i++) { posSteps[i] = p; tgtSteps[i] = p; vel[i] = 0; frac[i] = 0; }
+    interrupts();
+    Serial.println("OK home");
   } else if (s[0] == '?') {
     report();
   }
