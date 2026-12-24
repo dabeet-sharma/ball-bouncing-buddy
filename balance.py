@@ -68,7 +68,7 @@ DEFAULT_CFG = {
     "front_edge": None,      # which image edge faces the front: "top", "bottom", "left", "right"
     "right_edge": None,      # which image edge faces your right (M4)
     "mm_per_px": 0.213,      # calculated for the stock lens at ball height, 640x480 mode (check with a ruler)
-    "thresh": 65, "dark": True,
+    "dark_pct": 82, "dark": True,   # ball = darker than this % of the ceiling (adapts to the room light)
     "min_r": 6, "max_r": 200,   # ball radius limits, px (about 94 at working height, 165 with the plate down)
     "exposure": 80,          # fixed exposure, 0.1 ms units (80 = 8 ms), so the threshold stays valid
     "trim_roll": 0.0, "trim_pitch": 0.0, "gain": 1.0,
@@ -246,6 +246,15 @@ def grab_gray(cap):
     return frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
+def ball_threshold(gray, cfg):
+    """Brightness that separates ball and ceiling, from how bright the ceiling is right now."""
+    s = gray[::8, ::8]
+    s = s[s < GLARE]
+    ceiling = float(np.percentile(s, 60)) if len(s) > 100 else 80.0
+    f = cfg["dark_pct"] / 100.0
+    return ceiling * f if cfg["dark"] else min(250.0, ceiling * (2.0 - f))
+
+
 def find_ball(gray, thresh, min_r, dark, max_r):
     blur = cv2.GaussianBlur(gray, (7, 7), 0)
     _, mask = cv2.threshold(blur, thresh, 255, cv2.THRESH_BINARY_INV if dark else cv2.THRESH_BINARY)
@@ -341,8 +350,9 @@ def fit_ball(pts, mask, cx, cy, radius, reach, enough=None):
     seen = len(np.unique(ang.astype(int) % 36)) / 36.0          # how much of the outline we really see
     if seen < 0.25:
         return None
+    real_r = float(np.hypot(on[:, 0], on[:, 1]).mean())
     if seen > 0.45:                                             # nearly half a perfect circle, right where it should
-        return float(c[0]), float(c[1]), float(radius), seen    # be: that's the ball, even if the lamp shines through it
+        return float(c[0]), float(c[1]), real_r, seen           # be: that's the ball, even if the lamp shines through it
     h, w = mask.shape                                           # less outline: the inside must be dark too
     a = np.linspace(0, 2 * math.pi, 24, endpoint=False)
     px = np.concatenate([c[0] + f * radius * np.cos(a) for f in (0.3, 0.6, 0.85)]).astype(int)
@@ -350,7 +360,26 @@ def fit_ball(pts, mask, cx, cy, radius, reach, enough=None):
     inn = (px >= 0) & (px < w) & (py >= 0) & (py < h)
     if inn.sum() < 8 or (mask[py[inn], px[inn]] > 0).mean() < 0.6:
         return None
-    return float(c[0]), float(c[1]), float(radius), seen
+    return float(c[0]), float(c[1]), real_r, seen
+
+
+def new_ball(gray, mask, r_calc, ratio):
+    """No idea where the ball is: try every dark blob and keep the one with the best round outline."""
+    best = None
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:3]:
+        if cv2.contourArea(c) < 0.25 * math.pi * r_calc * r_calc:
+            break
+        (bx, by), br = cv2.minEnclosingCircle(c)
+        x, y, bw, bh = cv2.boundingRect(c)
+        for f in ([ratio] if ratio else np.arange(0.80, 1.36, 0.06)):
+            for gx, gy in ((bx, by), (x + bw / 2, y + bh / 2)):
+                b = track_ball(gray, mask, gx, gy, r_calc * f)
+                if b and b[3] >= 0.5 and (best is None or b[3] > best[3]):
+                    best = b
+        if best and best[3] > 0.8:
+            break
+    return best
 
 
 def put(vis, lines, y0=20, color=(0, 255, 255)):
@@ -653,7 +682,7 @@ def main():
                 return
 
         # ---------------- balance loop ----------------
-        cv2.createTrackbar("threshold", "bouncer", int(cfg["thresh"]), 255, lambda v: None)
+        cv2.createTrackbar("ball darkness %", "bouncer", int(cfg["dark_pct"]), 100, lambda v: None)
         paused = False
         ctl, path = C.Controller(), C.ShapePath()
         lift_top = highest_lift()
@@ -673,23 +702,20 @@ def main():
                 print("camera read failed"); break
             now = time.time(); dt = max(1e-3, min(0.05, now - t_prev)); t_prev = now
             h, w = gray.shape
-            cfg["thresh"] = cv2.getTrackbarPos("threshold", "bouncer")
             lift.step(dt)
             r_calc = expected_radius(lift.x, cfg)
             r_now = r_calc * (ball_r or 1.0)
-            blob, mask = find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"], cfg["max_r"])
-            whole = (blob and min(blob[0], w - blob[0]) > blob[2] + 4 and min(blob[1], h - blob[1]) > blob[2] + 4
-                     and blob[3] > 0.93 * math.pi * blob[2] ** 2 and 0.6 < blob[2] / r_calc < 1.6)
-            if whole and (ball_r is None or ctl.est is None):
-                ball_r = blob[2] / r_calc               # how big the ball really looks
-            elif whole and abs(blob[2] / r_now - 1) < 0.08:
-                ball_r += 0.02 * (blob[2] / r_calc - ball_r)
+            cfg["dark_pct"] = max(40, min(97, cv2.getTrackbarPos("ball darkness %", "bouncer")))
+            _, mask = find_ball(gray, ball_threshold(gray, cfg), cfg["min_r"], cfg["dark"], cfg["max_r"])
             ball = None
             if ctl.est:                                 # look where physics says the ball must be
                 gx, gy = plate_mm_to_px(*ctl.est[:2], w, h, cfg, lift.x)
                 ball = track_ball(gray, mask, gx, gy, r_now)
-            if ball is None and whole:                  # new ball, or it was moved: only a whole one counts
-                ball = blob
+            if ball is None:                            # new ball, or it was moved
+                ball = new_ball(gray, mask, r_calc, ball_r if ctl.est else None)
+            if ball and ball[3] > 0.6:                  # learn how big the ball really looks
+                q = ball[2] / r_calc
+                ball_r = q if ball_r is None or ctl.est is None else ball_r + 0.05 * (q - ball_r)
             seen = ball_to_plate_mm(ball[0], ball[1], w, h, cfg, lift.x) if ball else None
             want = [0.0, 0.0]
             if paused:

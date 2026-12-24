@@ -11,13 +11,17 @@ physics looks DELAY seconds ahead, because that is how late the plate reacts.
 import math
 from collections import deque
 
-KP = 0.070                   # degrees of tilt per mm of ball offset
-KD = 0.035                   # degrees per (mm/s) of ball speed
-ROLL_ACC = 102.7             # mm/s^2 a hollow ball gains per degree of tilt (3/5 g)
+KP = 0.100                   # degrees of tilt per mm of ball offset
+KD = 0.050                   # degrees per (mm/s) of ball speed
+ROLL_ACC = 85.0              # mm/s^2 the ball gains per degree of tilt (measured from the 24 Dec log; theory 3/5 g = 103)
 DELAY = 0.050                # s from 'the ball moved' to 'the plate reacted' (camera + USB + motors)
 OBSERVER = 9.0               # how fast the camera corrects the physics (rad/s): lower = smoother
 LEVEL_MAX = 2.5              # most the learned 'true level' may differ from zero, degrees
 COAST = 0.6                  # s to keep going on physics alone when the camera loses the ball
+JUMP = 8.0                   # mm; a ball can't be further than this from where physics expects it one frame later
+JUMP_GROW = 150.0            # mm/s; ...plus this much for every second it was hidden
+MOVED = 0.15                 # s; but if it is seen steadily somewhere else this long, someone moved it: believe it
+FIRST_LOOK = 4               # frames in a row a new ball must be seen in one place before we believe it
 PLATE_EDGE = 100.0           # mm; if the ball is predicted past this, it has fallen off
 
 # ---------------- resting: ball still and near the middle -> hold the plate still ----------------
@@ -133,6 +137,8 @@ class Controller:
         """Ball gone. The learned level is kept: it belongs to the machine, not the ball."""
         self.est = None                 # (x, y, vx, vy) now
         self.blind = 0.0                # seconds since the camera last saw the ball
+        self.other = None               # [x, y, frames, seconds]: something ball-like where the ball can't be
+        self.rejected = False           # this frame's sighting was impossible, so it was ignored
         self.calm = None
         self.still, self.resting = 0.0, False
 
@@ -142,6 +148,15 @@ class Controller:
         while len(self.sent) > 1 and sum(s[0] for s in self.sent) - self.sent[0][0] > DELAY:
             self.sent.popleft()
 
+    def _steady(self, seen, dt):
+        """How long has this sighting been in (nearly) the same place?"""
+        o = self.other
+        if o and math.hypot(seen[0] - o[0], seen[1] - o[1]) < JUMP:
+            self.other = [seen[0], seen[1], o[2] + 1, o[3] + dt]
+        else:
+            self.other = [seen[0], seen[1], 1, 0.0]
+        return self.other
+
     def _roll(self, state, roll, pitch, dt):
         x, y, vx, vy = state
         ax, ay = self.push[0] - ROLL_ACC * pitch, self.push[1] - ROLL_ACC * roll
@@ -149,12 +164,23 @@ class Controller:
 
     def advance(self, dt, seen=None):
         """One frame: physics first, then correct it with what the camera saw (x, y), or None."""
+        self.rejected = False
         if self.est is None:
-            if seen:
-                self.est, self.blind = (seen[0], seen[1], 0.0, 0.0), 0.0
+            if seen and self._steady(seen, dt)[2] >= FIRST_LOOK:
+                self.est, self.blind, self.other = (seen[0], seen[1], 0.0, 0.0), 0.0, None
+            elif not seen:
+                self.other = None
             return self.est is not None
         roll, pitch = self.sent[0][1:] if self.sent else (0.0, 0.0)
         s = list(self._roll(self.est, roll, pitch, dt))
+        if seen and math.hypot(seen[0] - s[0], seen[1] - s[1]) > JUMP + JUMP_GROW * self.blind:
+            self.rejected = True                      # balls don't teleport
+            if self._steady(seen, dt)[3] >= MOVED:    # ...unless it really is over there
+                self.est, self.blind, self.other = (seen[0], seen[1], 0.0, 0.0), 0.0, None
+                return True
+            seen = None
+        elif seen:
+            self.other = None
         if seen:
             self.blind = 0.0
             w = OBSERVER

@@ -35,7 +35,7 @@ class TimedTeensy(B.Teensy):
     def timed(self, ms, roll, pitch, lift=0.0):
         """Queue 'be at this plate pose in exactly ms milliseconds'."""
         a = B.plate_to_motors(roll, pitch, lift)
-        if any(v < B.MOTOR_MIN or v > B.MOTOR_MAX for v in a):
+        if not B.pose_ok(a):
             return False
         self.last, self.last_pose = a, (roll, pitch, lift)
         self.cmd(f"T {ms:.1f} " + " ".join(f"{v:.3f}" for v in a))
@@ -106,7 +106,7 @@ def tool_height(args):
         sys.exit("Run balance.py once first (it does the camera setup).")
     cap = B.open_camera(args.cam, args.w, args.h, cfg["exposure"])
     cv2.namedWindow("bouncer")
-    cv2.createTrackbar("threshold", "bouncer", int(cfg["thresh"]), 255, lambda v: None)
+    cv2.createTrackbar("ball darkness %", "bouncer", int(cfg["dark_pct"]), 100, lambda v: None)
     ball3d, pred = Ball3D(cfg), LandingPredictor()
     last_pred = None
     while True:
@@ -114,8 +114,8 @@ def tool_height(args):
         if gray is None:
             break
         now = time.time(); h, w = gray.shape
-        cfg["thresh"] = cv2.getTrackbarPos("threshold", "bouncer")
-        ball, mask = B.find_ball(gray, cfg["thresh"], cfg["min_r"], cfg["dark"], cfg["max_r"])
+        cfg["dark_pct"] = max(40, min(97, cv2.getTrackbarPos("ball darkness %", "bouncer")))
+        ball, mask = B.find_ball(gray, B.ball_threshold(gray, cfg), cfg["min_r"], cfg["dark"], cfg["max_r"])
         vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         B.draw_arm_labels(vis, cfg)
         lines = ["HEIGHT TEST (motors not used)",
@@ -148,14 +148,16 @@ def tool_height(args):
 
 
 def tool_taps(args):
-    rest = B.load_cfg()["rest_deg"]
+    cfg = B.load_cfg()
+    rest = cfg["down_deg"]
     if not rest and not args.dry:
-        sys.exit("Run balance.py once first (it learns how far to raise the plate).")
+        sys.exit("Run range_finder.py once first (it measures how far to raise the plate).")
+    B.MOTOR_MAX = cfg["motor_max"] or B.MOTOR_MAX
     print("\nSTART POSITION CHECK: plate resting on the motor towers, nothing on it, 48 V ON.")
     input("Press Enter when ready (Ctrl+C to stop at any time) ")
     t = TimedTeensy(args.port, args.dry)
     try:
-        t.set_zero(start=True)
+        t.home(rest or 0.0)
         B.move_all(t, rest or 0.0)
         t.set_zero()
         if input("Are all 4 cranks horizontal? Type y to start tapping: ").strip().lower() != "y":
