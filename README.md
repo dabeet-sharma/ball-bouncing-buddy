@@ -2,6 +2,12 @@
 
 A four-arm robot that balances a table-tennis ball on a clear plate, rolls it along shapes, and **bounces it in the air**, using one camera that looks up through the plate.
 
+<p align="center">
+  <img src="docs/bounce.gif" width="32%" alt="Bouncing the ball about 300 mm high">
+  <img src="docs/bounce_closeup.gif" width="32%" alt="Bouncing, close-up">
+  <img src="docs/balance_side.gif" width="32%" alt="Balancing the ball">
+</p>
+
 ![Bounce mode](docs/bounce.png)
 
 ## What it has done on the real machine
@@ -27,6 +33,14 @@ When balancing, a physics model carries on through camera delay and short moment
 
 ![Balance mode](docs/balance.png)
 
+<p align="center">
+  <img src="docs/app_balance_star.jpg" width="40%" alt="The display while the ball traces a star">
+  <img src="docs/app_bouncing.gif" width="36%" alt="The display while bouncing">
+</p>
+<p align="center">
+  <img src="docs/balance.gif" width="60%" alt="Balancing on the real machine">
+</p>
+
 ## Hardware
 
 - Raspberry Pi 5: camera and control
@@ -36,6 +50,17 @@ When balancing, a physics model carries on through camera delay and short moment
 - 203 × 203 mm clear acrylic plate in a 3D-printed frame
 
 Pins, wiring, driver switches and geometry are in the [project notes](NOTES.md).
+
+<p align="center">
+  <img src="docs/assembled.jpg" width="24%" alt="The assembled machine">
+  <img src="docs/motors_and_camera.jpg" width="24%" alt="Motor towers around the camera">
+  <img src="docs/electronics_rack.jpg" width="24%" alt="Power supply, drivers and Pi in the rack">
+  <img src="docs/wiring.jpg" width="24%" alt="Wiring">
+</p>
+
+## Print files
+
+All printed parts are in [`stl/`](stl). Each file name says the material and how many to print: `1_ABS_x4_Crank arm.stl` is four crank arms in ABS. The arms and motor towers are ABS; the frame, base and rack are PLA.
 
 ## Run it
 
@@ -101,4 +126,4 @@ Each step is a tag, so you can look at the project as it was.
 
 The versions were put into git afterwards from files and snapshots saved while building, with their original dates.
 
-*The pictures on this page show the real display with a simulated ball.*
+*The screenshots (`bounce.png`, `balance.png`, `calibration.png`) show the real display with a simulated ball. The GIFs and photos are of the real machine.*
