@@ -3,7 +3,7 @@
 A four-arm robot that balances a table-tennis ball on a clear plate, rolls it along shapes, and **bounces it in the air**, using one camera that looks up through the plate.
 
 <p align="center">
-  <img src="docs/bounce.gif" width="32%" alt="Bouncing the ball about 300 mm high">
+  <img src="docs/bounce_side.gif" width="32%" alt="Bouncing the ball on the finished machine">
   <img src="docs/bounce_closeup.gif" width="32%" alt="Bouncing, close-up">
   <img src="docs/balance_side.gif" width="32%" alt="Balancing the ball">
 </p>
@@ -35,7 +35,7 @@ When balancing, a physics model carries on through camera delay and short moment
 
 <p align="center">
   <img src="docs/app_balance_star.jpg" width="40%" alt="The display while the ball traces a star">
-  <img src="docs/app_bouncing.gif" width="36%" alt="The display while bouncing">
+  <img src="docs/bounce_screen.gif" width="44%" alt="The machine bouncing next to the live display">
 </p>
 <p align="center">
   <img src="docs/balance.gif" width="60%" alt="Balancing on the real machine">
