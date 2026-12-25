@@ -130,3 +130,7 @@ Each step is a tag, so you can look at the project as it was.
 The versions were put into git afterwards from files and snapshots saved while building, with their original dates.
 
 *The screenshots (`bounce.png`, `balance.png`, `calibration.png`) show the real display with a simulated ball. The GIFs and photos are of the real machine.*
+
+## License
+
+MIT, see [LICENSE](LICENSE). This covers the code, the STL print files and the pictures.
