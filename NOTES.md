@@ -140,6 +140,9 @@ Stand at the FRONT (cable side) looking down:
   Nothing is learned from a bounce with an impossible bounciness. Simulated only (`blind=.35 hfail=.9`, 3 runs): old lost the ball 3 times, new never.
 - Real run 24 Dec 18:09 (v18 with `guess`): 114 hits (stopped by hand), 109 at 300 mm: median 302, spread 16 mm (261 to 337), the steadiest so far. Longest time
   without the ball 94 ms (was 350), no impossible heights, no gap over 20 ms. Handover at 38 mm, then at most 15 mm from the middle. Level moved 1.5 degrees.
+- Real run 24 Dec 21:48 (v18, 6.8 min): 200 of 200 (goal reached), raised from 120 to 240 mm during the run. Asked 200 mm: median 208 (34 hits); 230: 241 (22);
+  240: 256 (58), spread 24 mm, so a little too high. Soft landing 5 hops, last one 48 mm. Then circle, star, figure 8 and triangle at 54 mm. Level moved 1.3 degrees.
+  Camera gaps up to 82 ms around 122 to 126 s (during the circle); cause not known. `bounce_aim` y went to 28 (limit 40). `parked` stayed empty: set zero next time.
 - Simulator: use `nolearn=1` for shapes (the real machine's corrections don't fit it).
 - Circles (24 Dec logs, size 55): at speed 1.9 the ball's speed varies about 9%, at speed 1.0 20 to 36%, in v12 as well as now. Slow circles wobble once per
   turn of the ball (126 mm): probably a ball that is heavier on one side. The app used to go back to speed 1.0 at every start; now it remembers
